@@ -26,12 +26,13 @@ jobs:
 
       - name: Test on Mesa Lavapipe with synchronization validation
         env:
-          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
           VKSHARE_VALIDATION: "1"
           VK_ADD_LAYER_PATH: /usr/share/vulkan/explicit_layer.d
           VKSHARE_REQUIRE_INTEROP: "1"
-        run: ctest --test-dir build --output-on-failure --verbose
+        run: |
+          LVP=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)
+          VK_DRIVER_FILES="$LVP" VK_ICD_FILENAMES="$LVP" \
+            ctest --test-dir build --output-on-failure --verbose
 
   sanitizers:
     runs-on: ubuntu-24.04
@@ -54,10 +55,11 @@ jobs:
 
       - name: Test under ASan/LSan/UBSan on Mesa Lavapipe
         env:
-          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
           VKSHARE_REQUIRE_INTEROP: "1"
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
           LSAN_OPTIONS: suppressions=tests/lsan.supp
-        run: ctest --test-dir build-asan --output-on-failure --verbose
+        run: |
+          LVP=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)
+          VK_DRIVER_FILES="$LVP" VK_ICD_FILENAMES="$LVP" \
+            ctest --test-dir build-asan --output-on-failure --verbose

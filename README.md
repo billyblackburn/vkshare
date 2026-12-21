@@ -117,7 +117,8 @@ VKSHARE_VALIDATION=1 VK_ADD_LAYER_PATH=/usr/share/vulkan/explicit_layer.d \
 ./build/vkshare_test --ipc
 
 # Force Mesa Lavapipe and fail if no shareable image path works
-VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+LVP=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)
+VK_DRIVER_FILES="$LVP" VK_ICD_FILENAMES="$LVP" \
 VKSHARE_REQUIRE_INTEROP=1 \
 ctest --test-dir build --output-on-failure
 ```
