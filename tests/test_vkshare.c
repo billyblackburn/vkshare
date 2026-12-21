@@ -1381,7 +1381,7 @@ static int run_stress_and_fd_errors(app_device_t *a, app_device_t *b, const vksh
         }
     }
 
-    /* Mismatched size rejection: 128x128 needs 4x the backing storage of 64x64. */
+    /* Mismatched size rejection: request far more storage than any padded small BO. */
     {
         vkshare_image_t exported = {0};
         vkshare_image_t bad = {0};
@@ -1392,8 +1392,8 @@ static int run_stress_and_fd_errors(app_device_t *a, app_device_t *b, const vksh
             return 1;
         }
         vkshare_image_info_t wrong = *config;
-        wrong.width = TEST_WIDTH * 2;
-        wrong.height = TEST_HEIGHT * 2;
+        wrong.width = TEST_WIDTH * 8;
+        wrong.height = TEST_HEIGHT * 8;
         if (wrong.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
             wrong.drm_modifier = exported.drm_modifier;
         }
@@ -1411,7 +1411,7 @@ static int run_stress_and_fd_errors(app_device_t *a, app_device_t *b, const vksh
         }
     }
 
-    /* Mismatched format rejection: RGBA32F is 4x larger per pixel than RGBA8. */
+    /* Mismatched format rejection: 256x256 RGBA32F needs ~1 MiB, far beyond a padded 64x64 BO. */
     {
         vkshare_image_t exported = {0};
         vkshare_image_t bad = {0};
@@ -1423,6 +1423,8 @@ static int run_stress_and_fd_errors(app_device_t *a, app_device_t *b, const vksh
         }
         vkshare_image_info_t wrong = *config;
         wrong.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+        wrong.width = TEST_WIDTH * 4;
+        wrong.height = TEST_HEIGHT * 4;
         if (wrong.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
             wrong.drm_modifier = exported.drm_modifier;
         }

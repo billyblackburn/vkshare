@@ -173,6 +173,17 @@ static VkResult validate_import_fd_size(int fd, VkDeviceSize required_size) {
         set_error("fstat(%d) failed: %s", fd, strerror(errno));
         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     }
+    if (st.st_size <= 0) {
+        /* Some exporters report zero st_size; fall back to lseek if supported. */
+        off_t position = lseek(fd, 0, SEEK_CUR);
+        if (position >= 0) {
+            off_t end = lseek(fd, 0, SEEK_END);
+            if (end > 0) {
+                (void)lseek(fd, position, SEEK_SET);
+                st.st_size = (off_t)end;
+            }
+        }
+    }
     if (st.st_size > 0 && (uint64_t)st.st_size < (uint64_t)required_size) {
         set_error("import fd is too small (%lld bytes) for the requested image layout (%llu bytes); "
                   "check width/height/format/tiling metadata",
