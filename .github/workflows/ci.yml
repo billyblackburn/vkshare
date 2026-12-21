@@ -58,7 +58,7 @@ jobs:
           VKSHARE_REQUIRE_INTEROP: "1"
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-          LSAN_OPTIONS: suppressions=tests/lsan.supp
+          LSAN_OPTIONS: "suppressions=${{ github.workspace }}/tests/lsan.supp"
         run: |
           LVP=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)
           VK_DRIVER_FILES="$LVP" VK_ICD_FILENAMES="$LVP" \
