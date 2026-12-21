@@ -78,6 +78,7 @@ if(VKSHARE_BUILD_TESTS)
     endif()
     add_test(NAME vkshare_test COMMAND vkshare_test)
     add_test(NAME vkshare_ipc_test COMMAND vkshare_test --ipc)
+    add_test(NAME vkshare_timeline_test COMMAND vkshare_test --timeline)
 
     option(VKSHARE_BUILD_GBM_DEMO "Build the optional GBM DMA-BUF import demo" ON)
     if(VKSHARE_BUILD_GBM_DEMO)

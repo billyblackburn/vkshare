@@ -165,7 +165,8 @@ VKSHARE_API VkResult vkshare_find_drm_modifier(const vkshare_device_t *device,
 
 /*
  * Create an exportable shareable image and export a Linux file descriptor.
- * On success the caller owns *out_fd and must close() it when no longer needed.
+ * On success the caller owns *out_fd (with FD_CLOEXEC set) and must close() it
+ * when no longer needed.
  * VKSHARE_DRM_MODIFIER_AUTO is resolved before creation when DRM modifier tiling
  * is requested.
  */
@@ -191,8 +192,8 @@ VKSHARE_API void vkshare_image_destroy(const vkshare_device_t *device, vkshare_i
 
 /*
  * Create an exportable external semaphore (binary or timeline) and export an
- * OPAQUE_FD handle. On success the caller owns *out_fd and must close() it or
- * import it into another device.
+ * OPAQUE_FD handle. On success the caller owns *out_fd (with FD_CLOEXEC set)
+ * and must close() it or import it into another device.
  */
 VKSHARE_API VkResult vkshare_export_semaphore(const vkshare_device_t *device,
                                               const vkshare_semaphore_info_t *info,

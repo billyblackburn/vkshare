@@ -82,9 +82,11 @@ host lacks a capability; set `VKSHARE_REQUIRE_INTEROP=1` to make missing interop
    processes close their received/exported fds right after import/send; the consumer
    verifies the pattern. Exercises metadata/stride transfer and catches hidden
    same-process assumptions.
-3. **Semaphore ping-pong + Synchronization Validation** (`vkshare_test`): four GPU passes
-   alternating producer/consumer via binary and timeline external semaphores without
-   `vkDeviceWaitIdle`; verifies every intermediate readback. Run with
+3. **Semaphore ping-pong + Synchronization Validation**: four GPU passes alternating
+   producer/consumer without `vkDeviceWaitIdle`, verifying every intermediate readback.
+   Binary semaphore roundtrips run in `vkshare_test`; timeline semaphores run in a
+   separate `vkshare_test --timeline` process (avoiding fd-number-reuse false positives in
+   older validation layers when binary and timeline fds share numbers). Run with
    `VKSHARE_VALIDATION=1` to enable Khronos Synchronization Validation plus a debug
    messenger that fails the test on any validation error.
 4. **FD leak & error stress** (`vkshare_test`): 1,000 export/import/destroy cycles with an
@@ -248,6 +250,10 @@ value `1` on device A and waits for value `1` on device B.
   match the producer's layout/synchronization protocol accordingly.
 - **Format mapping is app-owned**: `vkshare` reports `VkFormat` and `drm_modifier`; mapping
   to DRM fourcc/plane metadata for KMS, EGL, or compositors is left to the application.
+- **NVIDIA notes**: NVIDIA drivers may return exported fds without `FD_CLOEXEC`; `vkshare`
+  sets it explicitly before returning. NVIDIA also pads small DMA-BUF backing sizes (for
+  example a 64x64 RGBA8 BO may have a 64 KiB backing fd), so mismatch rejection uses the
+  actual fd size rather than assuming `width * height * bytes_per_pixel`.
 
 ## Scope and non-goals
 

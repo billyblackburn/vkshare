@@ -1975,15 +1975,73 @@ cleanup:
     return rc;
 }
 
+static int run_timeline_suite(app_device_t *a, app_device_t *b, const vkshare_image_info_t *config,
+                              const vkshare_caps_t *caps_a, const vkshare_caps_t *caps_b) {
+    int can_run = caps_a->semaphore_opaque_fd_export && caps_a->semaphore_opaque_fd_import &&
+                  caps_b->semaphore_opaque_fd_export && caps_b->semaphore_opaque_fd_import &&
+                  caps_a->timeline_semaphore && caps_b->timeline_semaphore;
+    if (!can_run) {
+        printf("[skip] timeline semaphore tests skipped: timeline/OPAQUE_FD external semaphores unavailable\n");
+        return 0;
+    }
+    vkshare_semaphore_info_t timeline_info = {
+        .handle_type = VKSHARE_HANDLE_OPAQUE_FD,
+        .timeline = VK_TRUE,
+        .initial_value = 0,
+    };
+    vkshare_semaphore_t timeline_a = {0};
+    vkshare_semaphore_t timeline_b = {0};
+    int timeline_fd = -1;
+    VkResult tr = vkshare_export_semaphore(a->share, &timeline_info, &timeline_a, &timeline_fd);
+    if (tr != VK_SUCCESS) {
+        fprintf(stderr, "timeline vkshare_export_semaphore failed: %d (%s)\n", (int)tr, vkshare_last_error());
+        return 1;
+    }
+    tr = vkshare_import_semaphore(b->share, &timeline_info, timeline_fd, &timeline_b);
+    close(timeline_fd);
+    if (tr != VK_SUCCESS) {
+        vkshare_semaphore_destroy(a->share, &timeline_a);
+        fprintf(stderr, "timeline vkshare_import_semaphore failed: %d (%s)\n", (int)tr, vkshare_last_error());
+        return 1;
+    }
+    VkSemaphoreSignalInfo signal_info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+        .semaphore = timeline_a.semaphore,
+        .value = 1,
+    };
+    VkResult signal_result = vkSignalSemaphore(a->device, &signal_info);
+    uint64_t wait_value = 1;
+    VkSemaphoreWaitInfo wait_info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+        .semaphoreCount = 1,
+        .pSemaphores = &timeline_b.semaphore,
+        .pValues = &wait_value,
+    };
+    VkResult wait_result = vkWaitSemaphores(b->device, &wait_info, 1000000000ULL);
+    vkshare_semaphore_destroy(a->share, &timeline_a);
+    vkshare_semaphore_destroy(b->share, &timeline_b);
+    if (signal_result != VK_SUCCESS || wait_result != VK_SUCCESS) {
+        fprintf(stderr, "timeline external semaphore signal/wait failed: signal=%d wait=%d\n",
+                (int)signal_result, (int)wait_result);
+        return 1;
+    }
+    printf("[ok] timeline external semaphore export/import/signal/wait\n");
+    if (run_pingpong(a, b, config, 1) != 0) {
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 3 && strcmp(argv[1], "--ipc-consumer") == 0) {
         return run_ipc_consumer(atoi(argv[2]));
     }
-    if (argc >= 2 && strcmp(argv[1], "--ipc") != 0) {
-        fprintf(stderr, "usage: %s [--ipc | --ipc-consumer <fd>]\n", argv[0]);
+    if (argc >= 2 && strcmp(argv[1], "--ipc") != 0 && strcmp(argv[1], "--timeline") != 0) {
+        fprintf(stderr, "usage: %s [--ipc | --timeline | --ipc-consumer <fd>]\n", argv[0]);
         return 2;
     }
     int ipc_only = argc >= 2 && strcmp(argv[1], "--ipc") == 0;
+    int timeline_only = argc >= 2 && strcmp(argv[1], "--timeline") == 0;
     setvbuf(stdout, NULL, _IONBF, 0);
     VkInstance instance = VK_NULL_HANDLE;
     app_device_t a = {0};
@@ -2051,6 +2109,17 @@ int main(int argc, char **argv) {
         rc = 0;
         goto cleanup;
     }
+    if (timeline_only) {
+        if (run_timeline_suite(&a, &b, &configs[0], &caps_a, &caps_b) != 0) {
+            goto cleanup;
+        }
+        if (check_validation_clean("vkshare_test --timeline") != 0) {
+            goto cleanup;
+        }
+        printf("vkshare timeline test PASSED\n");
+        rc = 0;
+        goto cleanup;
+    }
 
     int use_semaphores = caps_a.semaphore_opaque_fd_export && caps_a.semaphore_opaque_fd_import &&
                          caps_b.semaphore_opaque_fd_export && caps_b.semaphore_opaque_fd_import;
@@ -2060,62 +2129,12 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (use_semaphores && caps_a.timeline_semaphore && caps_b.timeline_semaphore) {
-        vkshare_semaphore_info_t timeline_info = {
-            .handle_type = VKSHARE_HANDLE_OPAQUE_FD,
-            .timeline = VK_TRUE,
-            .initial_value = 0,
-        };
-        vkshare_semaphore_t timeline_a = {0};
-        vkshare_semaphore_t timeline_b = {0};
-        int timeline_fd = -1;
-        VkResult tr = vkshare_export_semaphore(a.share, &timeline_info, &timeline_a, &timeline_fd);
-        if (tr != VK_SUCCESS) {
-            fprintf(stderr, "timeline vkshare_export_semaphore failed: %d (%s)\n", (int)tr, vkshare_last_error());
-            goto cleanup;
-        }
-        tr = vkshare_import_semaphore(b.share, &timeline_info, timeline_fd, &timeline_b);
-        close(timeline_fd);
-        if (tr != VK_SUCCESS) {
-            vkshare_semaphore_destroy(a.share, &timeline_a);
-            fprintf(stderr, "timeline vkshare_import_semaphore failed: %d (%s)\n", (int)tr, vkshare_last_error());
-            goto cleanup;
-        }
-        VkSemaphoreSignalInfo signal_info = {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
-            .semaphore = timeline_a.semaphore,
-            .value = 1,
-        };
-        VkResult signal_result = vkSignalSemaphore(a.device, &signal_info);
-        uint64_t wait_value = 1;
-        VkSemaphoreWaitInfo wait_info = {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-            .semaphoreCount = 1,
-            .pSemaphores = &timeline_b.semaphore,
-            .pValues = &wait_value,
-        };
-        VkResult wait_result = vkWaitSemaphores(b.device, &wait_info, 1000000000ULL);
-        vkshare_semaphore_destroy(a.share, &timeline_a);
-        vkshare_semaphore_destroy(b.share, &timeline_b);
-        if (signal_result != VK_SUCCESS || wait_result != VK_SUCCESS) {
-            fprintf(stderr, "timeline external semaphore signal/wait failed: signal=%d wait=%d\n",
-                    (int)signal_result, (int)wait_result);
-            goto cleanup;
-        }
-        printf("[ok] timeline external semaphore export/import/signal/wait\n");
-    }
-
     if (use_semaphores) {
         if (run_pingpong(&a, &b, &configs[0], 0) != 0) {
             goto cleanup;
         }
-        if (caps_a.timeline_semaphore && caps_b.timeline_semaphore) {
-            if (run_pingpong(&a, &b, &configs[0], 1) != 0) {
-                goto cleanup;
-            }
-        }
     } else {
-        printf("[skip] binary/timeline ping-pong skipped: OPAQUE_FD external semaphores unavailable\n");
+        printf("[skip] binary ping-pong skipped: OPAQUE_FD external semaphores unavailable\n");
     }
 
     if (run_stress_and_fd_errors(&a, &b, &configs[0], &caps_a, &caps_b) != 0) {
