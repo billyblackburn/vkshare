@@ -96,6 +96,13 @@ host lacks a capability; set `VKSHARE_REQUIRE_INTEROP=1` to make missing interop
 5. **Real GBM consumer** (`vkshare_gbm_demo`): when built with `libgbm` and a DRM render
    node is present, allocates a headless GBM BO, imports its DMA-BUF fd through vkshare
    into Vulkan, writes/reads a pattern, and verifies exact contents and stride metadata.
+6. **Real Wayland/GBM presentation** (`vkshare_wayland_demo`): connects to the running
+   Wayland compositor, negotiates a format/modifier supported by the compositor, GBM, and
+   Vulkan via `zwp_linux_dmabuf_v1` v3, allocates a GBM BO, imports it through vkshare,
+   renders a pattern with Vulkan, and presents it on an xdg-shell window via `wl_buffer`.
+   Skips cleanly when no Wayland display or render node is available
+   (`VKSHARE_REQUIRE_WAYLAND=1` fails instead); `VKSHARE_WAYLAND_MS` controls display
+   duration (CTest uses 300 ms).
 
 Run the ladder with Khronos Validation Layers and/or Mesa Lavapipe:
 
@@ -130,12 +137,26 @@ LSAN_OPTIONS=suppressions=tests/lsan.supp \
 allocations (for example the libstdc++ emergency exception pool); vkshare allocations are
 not suppressed. `VKSHARE_SANITIZE=ON` adds ASan + UBSan to library and test targets.
 
-### GBM demo
+### GBM and Wayland demos
 
 `vkshare_gbm_demo` is built automatically when `libgbm` (`libgbm.so.1`) is found. It uses
 `/dev/dri/renderD128` (or `$VKSHARE_DRM_RENDER_NODE`) and allocates a GBM BO with the
 DMA-BUF modifier returned by `vkshare_find_drm_modifier`; on systems without a DRM render
 node it prints `[skip]` and exits 0 (set `VKSHARE_REQUIRE_GBM=1` to fail instead).
+
+`vkshare_wayland_demo` is built when libgbm and `wayland-client` headers/library are
+available (the generated `xdg-shell` and `linux-dmabuf-unstable-v1` bindings live in
+[`examples/wayland_protocols/`](examples/wayland_protocols/)). It is a real Wayland
+client: GBM allocates the buffer, vkshare imports it into Vulkan, Vulkan renders into it,
+and the same buffer is presented as a `wl_buffer` through `zwp_linux_dmabuf_v1` + xdg-shell.
+Run it manually with:
+
+```bash
+VKSHARE_WAYLAND_MS=1500 ./build/vkshare_wayland_demo
+```
+
+On a headless host or CI runner with no Wayland display it prints `[skip]` and exits 0
+(set `VKSHARE_REQUIRE_WAYLAND=1` to fail instead).
 
 ### NVIDIA / second-vendor check
 

@@ -15,7 +15,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build \
-            libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers
+            libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers \
+            libwayland-dev libgbm-dev
 
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -42,7 +43,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build \
-            libvulkan-dev mesa-vulkan-drivers
+            libvulkan-dev mesa-vulkan-drivers \
+            libwayland-dev libgbm-dev
 
       - name: Configure with ASan + UBSan
         run: cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DVKSHARE_SANITIZE=ON

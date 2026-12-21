@@ -96,6 +96,41 @@ if(VKSHARE_BUILD_TESTS)
                 endif()
             endif()
             add_test(NAME vkshare_gbm_demo COMMAND vkshare_gbm_demo)
+
+            option(VKSHARE_BUILD_WAYLAND_DEMO "Build the optional Wayland + GBM presentation demo" ON)
+            if(VKSHARE_BUILD_WAYLAND_DEMO)
+                find_path(VKSHARE_WAYLAND_CLIENT_INCLUDE_DIR
+                    NAMES wayland-client.h
+                    HINTS "$ENV{CONDA_PREFIX}/include" ${VKSHARE_LIB_HINTS}
+                    PATH_SUFFIXES include
+                )
+                find_library(VKSHARE_WAYLAND_CLIENT_LIBRARY
+                    NAMES wayland-client
+                    HINTS ${VKSHARE_LIB_HINTS}
+                )
+                if(VKSHARE_WAYLAND_CLIENT_INCLUDE_DIR AND VKSHARE_WAYLAND_CLIENT_LIBRARY)
+                    add_executable(vkshare_wayland_demo
+                        examples/vkshare_wayland_demo.c
+                        examples/wayland_protocols/xdg-shell-protocol.c
+                        examples/wayland_protocols/linux-dmabuf-unstable-v1-protocol.c
+                    )
+                    target_include_directories(vkshare_wayland_demo PRIVATE
+                        ${VKSHARE_WAYLAND_CLIENT_INCLUDE_DIR}
+                        ${CMAKE_CURRENT_SOURCE_DIR}/examples
+                    )
+                    target_link_libraries(vkshare_wayland_demo PRIVATE
+                        vkshare Vulkan::Vulkan ${VKSHARE_GBM_LIBRARY} ${VKSHARE_WAYLAND_CLIENT_LIBRARY}
+                    )
+                    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+                        target_compile_options(vkshare_wayland_demo PRIVATE -Wall -Wextra)
+                        if(UNIX AND NOT APPLE)
+                            target_link_options(vkshare_wayland_demo PRIVATE "-Wl,--allow-shlib-undefined")
+                        endif()
+                    endif()
+                    add_test(NAME vkshare_wayland_demo COMMAND vkshare_wayland_demo)
+                    set_tests_properties(vkshare_wayland_demo PROPERTIES ENVIRONMENT "VKSHARE_WAYLAND_MS=300")
+                endif()
+            endif()
         endif()
     endif()
 endif()

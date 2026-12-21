@@ -20,22 +20,7 @@
 #include <string.h>
 #include <unistd.h>
 
-/* Minimal libgbm ABI (Linux). */
-struct gbm_device;
-struct gbm_bo;
-extern struct gbm_device *gbm_create_device(int fd);
-extern void gbm_device_destroy(struct gbm_device *gbm);
-extern struct gbm_bo *gbm_bo_create_with_modifiers2(struct gbm_device *gbm, uint32_t width, uint32_t height,
-                                                    uint32_t format, const uint64_t *modifiers,
-                                                    unsigned int count, uint32_t flags);
-extern uint32_t gbm_bo_get_stride(struct gbm_bo *bo);
-extern uint64_t gbm_bo_get_modifier(struct gbm_bo *bo);
-extern int gbm_bo_get_fd(struct gbm_bo *bo);
-extern void gbm_bo_destroy(struct gbm_bo *bo);
-
-#define GBM_BO_USE_RENDERING (1u << 2)
-/* DRM_FORMAT_ABGR8888 = fourcc_code('A', 'B', '2', '4') = R8G8B8A8 bytes on LE. */
-#define DEMO_DRM_FORMAT_ABGR8888 0x34324241u
+#include "gbm_abi.h"
 
 #define DEMO_WIDTH 64u
 #define DEMO_HEIGHT 64u
@@ -251,10 +236,10 @@ int main(void) {
         goto cleanup;
     }
     printf("[info] GBM allocation format=ABGR8888 modifier=0x%llx\n", (unsigned long long)modifier);
-    bo = gbm_bo_create_with_modifiers2(gbm, DEMO_WIDTH, DEMO_HEIGHT, DEMO_DRM_FORMAT_ABGR8888, &modifier, 1,
+    bo = gbm_bo_create_with_modifiers2(gbm, DEMO_WIDTH, DEMO_HEIGHT, DRM_FORMAT_ABGR8888, &modifier, 1,
                                        GBM_BO_USE_RENDERING);
     if (!bo) {
-        bo = gbm_bo_create_with_modifiers2(gbm, DEMO_WIDTH, DEMO_HEIGHT, DEMO_DRM_FORMAT_ABGR8888, &modifier, 1, 0);
+        bo = gbm_bo_create_with_modifiers2(gbm, DEMO_WIDTH, DEMO_HEIGHT, DRM_FORMAT_ABGR8888, &modifier, 1, 0);
     }
     if (!bo) {
         if (env_truthy("VKSHARE_REQUIRE_GBM")) {
