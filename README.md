@@ -1,0 +1,202 @@
+# vkshare
+
+**Standard Vulkan external-memory + external-semaphore interop for Linux apps — no new standard, no new device.**
+
+`vkshare` is a small C11 library for sharing 2D images and semaphores between Vulkan
+devices or processes. It attaches to the application's existing `VkInstance` /
+`VkPhysicalDevice` / `VkDevice` and uses existing Khronos extensions:
+
+| Extension | Used for |
+| --- | --- |
+| `VK_KHR_external_memory_fd` | Export/import Linux file descriptors for `VkDeviceMemory` |
+| `VK_EXT_external_memory_dma_buf` | DMA-BUF handle type for buffers/images |
+| `VK_EXT_image_drm_format_modifier` | `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT` images and modifier selection |
+| `VK_KHR_external_semaphore_fd` | Export/import `OPAQUE_FD` external semaphores (binary + timeline) |
+
+The app keeps ownership of its Vulkan instance, device, queues, command buffers, layout
+transitions, synchronization protocol, UI, and lifetime. `vkshare` never creates a
+`VkDevice` or `VkQueue` and never submits work.
+
+## What it provides
+
+- **Attach to an app device** — `vkshare_device_create(instance, physical_device, device, &ctx)`
+- **Capability queries** — `vkshare_device_caps`, `vkshare_query_image_support`,
+  `vkshare_find_drm_modifier`
+- **Shareable 2D images** —
+  - `vkshare_export_image`: create an exportable image and return its `VkImage`,
+    `VkDeviceMemory`, layout metadata (`row_pitch`, `offset`, `size`), and fd
+  - `vkshare_import_image`: import an fd into an app device (duplicates the fd internally)
+  - Handles `VKSHARE_HANDLE_DMA_BUF` and `VKSHARE_HANDLE_OPAQUE_FD`
+  - Tiling: `VK_IMAGE_TILING_LINEAR`, `VK_IMAGE_TILING_OPTIMAL`, and
+    `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT` (including automatic modifier selection on
+    export)
+- **External semaphores** —
+  - `vkshare_export_semaphore` / `vkshare_import_semaphore` using
+    `VKSHARE_HANDLE_OPAQUE_FD`
+  - Supports binary and timeline semaphores
+- **Loud errors** — functions return `VkResult`; `vkshare_last_error()` gives an actionable
+  message on the calling thread.
+
+## Requirements
+
+- Linux (uses POSIX file descriptors)
+- Vulkan 1.2+ loader and headers; C11 compiler; CMake 3.20+ (build only)
+- The caller must enable the relevant extensions on its `VkDevice` before creating it:
+  - `VK_KHR_external_memory_fd` (required for external-memory images)
+  - `VK_KHR_external_semaphore_fd` (required for external semaphores)
+  - `VK_EXT_external_memory_dma_buf` (required for `VKSHARE_HANDLE_DMA_BUF`)
+  - `VK_EXT_image_drm_format_modifier` (required for DRM format modifier tiling; on
+    RADV this is required for DMA-BUF images)
+- The caller must enable the `timelineSemaphore` Vulkan 1.2 feature to use timeline
+  semaphores.
+
+## Build and test
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+If only `libvulkan.so.1` is installed (no `libvulkan.so` development symlink), point CMake
+at the loader explicitly:
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DVulkan_LIBRARY=/usr/lib/x86_64-linux-gnu/libvulkan.so.1
+```
+
+Run the end-to-end test with Khronos Validation Layers and/or Mesa Lavapipe:
+
+```bash
+# Native GPU + validation layers
+VKSHARE_VALIDATION=1 \
+VK_ADD_LAYER_PATH=/usr/share/vulkan/explicit_layer.d \
+./build/vkshare_test
+
+# Force Mesa Lavapipe and fail if no shareable image path works
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+VKSHARE_REQUIRE_INTEROP=1 \
+./build/vkshare_test
+```
+
+`vkshare_test` creates two logical `VkDevice`s on the first suitable physical device,
+exports an image on device A, imports it on device B, copies a known pixel pattern through
+the shared image, verifies exact contents, and exercises external `OPAQUE_FD` semaphores
+when the device supports them. It skips gracefully when a driver lacks the needed handle
+types unless `VKSHARE_REQUIRE_INTEROP=1` is set.
+
+## Usage sketch
+
+```c
+#include <vkshare.h>
+
+vkshare_device_t *share = NULL;
+vkshare_caps_t caps;
+if (vkshare_device_create(instance, physical_device, device, &share) != VK_SUCCESS) {
+    fprintf(stderr, "vkshare: %s\n", vkshare_last_error());
+    return 1;
+}
+vkshare_device_caps(share, &caps);
+
+vkshare_image_info_t info = {
+    .width = 64,
+    .height = 64,
+    .format = VK_FORMAT_R8G8B8A8_UNORM,
+    .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+             VK_IMAGE_USAGE_SAMPLED_BIT,
+    /* RADV requires DRM format modifier tiling for DMA-BUF images. */
+    .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+    .drm_modifier = VKSHARE_DRM_MODIFIER_AUTO,
+    .handle_type = VKSHARE_HANDLE_DMA_BUF,
+    .memory_type_index = VKSHARE_INVALID_MEMORY_TYPE,
+};
+
+vkshare_image_t exported;
+int fd = -1;
+if (vkshare_export_image(share, &info, &exported, &fd) != VK_SUCCESS) {
+    fprintf(stderr, "export failed: %s\n", vkshare_last_error());
+    return 1;
+}
+
+/* Send exported.drm_modifier, exported.row_pitch, fd, width, height, format to peer. */
+vkshare_image_info_t peer_info = info;
+peer_info.drm_modifier = exported.drm_modifier; /* peer passes exported.drm_modifier */
+vkshare_image_t imported;
+if (vkshare_import_image(peer_share, &peer_info, fd, &imported) != VK_SUCCESS) {
+    fprintf(stderr, "import failed: %s\n", vkshare_last_error());
+    return 1;
+}
+/* close(fd) after import returns; vkshare keeps its own duplicate. */
+
+/* App submits transfers/compute and records layout transitions on its own queues. */
+
+vkshare_image_destroy(peer_share, &imported);
+vkshare_image_destroy(share, &exported);
+vkshare_device_destroy(share);
+```
+
+### External semaphore handshake
+
+```c
+vkshare_semaphore_info_t sem_info = {
+    .handle_type = VKSHARE_HANDLE_OPAQUE_FD,
+    .timeline = VK_FALSE,
+};
+
+vkshare_semaphore_t producer_sem;
+int sem_fd = -1;
+vkshare_export_semaphore(producer_share, &sem_info, &producer_sem, &sem_fd);
+
+vkshare_semaphore_t consumer_sem;
+vkshare_import_semaphore(consumer_share, &sem_info, sem_fd, &consumer_sem);
+close(sem_fd); /* or let vkImportSemaphoreFdKHR consume it if using Vulkan directly */
+
+/* Producer submits work with pSignalSemaphores = &producer_sem.semaphore.
+ * Consumer submits work with pWaitSemaphores  = &consumer_sem.semaphore. */
+```
+
+For timeline semaphores set `.timeline = VK_TRUE` and `.initial_value = 0`. Imported
+timeline semaphores observe subsequent signals on the shared timeline; the test signals
+value `1` on device A and waits for value `1` on device B.
+
+## Driver notes and layout contract
+
+- **RADV / AMD**: `vkGetPhysicalDeviceImageFormatProperties2` reports DMA-BUF images as
+  unsupported for plain `LINEAR`/`OPTIMAL` tiling; they work with
+  `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT`. Pass
+  `drm_modifier = VKSHARE_DRM_MODIFIER_AUTO` on export (or call
+  `vkshare_find_drm_modifier`) and pass the exported `drm_modifier` to the importer.
+- **Mesa Lavapipe**: may support DMA-BUF linear images or only `OPAQUE_FD`; the test picks
+  whichever is supported and reports capabilities.
+- **Single-plane images only (v0.1)**: the API supports single-plane 2D images with
+  `mipLevels=1`, `arrayLayers=1`, `samples=1`, exclusive sharing, and
+  `initialLayout=VK_IMAGE_LAYOUT_UNDEFINED`. DRM modifiers that require more than one
+  memory plane (for example AMD DCC modifiers) are rejected by
+  `vkshare_find_drm_modifier` and `vkshare_export_image`/`vkshare_import_image` with a loud
+  error rather than silently returning incomplete metadata.
+- **Layout and memory visibility are app-owned**: `vkshare` creates/imports resources and
+  returns metadata; it does not know which layout your app uses. In the test, producer and
+  consumer both use `VK_IMAGE_LAYOUT_GENERAL` and synchronize queue work with a fence or
+  an external semaphore. A layout transition from `VK_IMAGE_LAYOUT_UNDEFINED` is allowed
+  to discard existing image contents under Vulkan rules; if you need content preserved,
+  match the producer's layout/synchronization protocol accordingly.
+- **Format mapping is app-owned**: `vkshare` reports `VkFormat` and `drm_modifier`; mapping
+  to DRM fourcc/plane metadata for KMS, EGL, or compositors is left to the application.
+
+## Scope and non-goals
+
+`vkshare` deliberately does **not**:
+
+- invent a new interop protocol; it only wraps standard Vulkan extensions
+- create or own a `VkDevice`, `VkQueue`, window surface, swapchain, or undo stack
+- implement a compositor, Wayland protocol, or app-specific integration (for example, Krita's
+  host-buffer plugin lives with its app, not here)
+- make a non-Vulkan app Vulkan-capable; it is for apps that already have a Vulkan device
+  or add one
+- provide a buffer export/import API yet (capability flags for buffers are reported for
+  planning) or `SYNC_FD` / DRM syncobj semaphores yet
+
+## License
+
+MIT — see [LICENSE](LICENSE).

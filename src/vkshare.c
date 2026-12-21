@@ -1,0 +1,1140 @@
+/*
+ * vkshare — generic Linux Vulkan external memory + external semaphore bridge.
+ *
+ * Uses only standard Vulkan extensions; never creates a VkDevice or VkQueue and
+ * never submits work on the caller's behalf.
+ */
+#include "vkshare.h"
+
+#include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static _Thread_local char g_last_error[512] = "";
+
+struct vkshare_device {
+    VkInstance instance;
+    VkPhysicalDevice physical_device;
+    VkDevice device;
+    VkPhysicalDeviceMemoryProperties memory_properties;
+
+    PFN_vkGetMemoryFdKHR get_memory_fd;
+    PFN_vkGetSemaphoreFdKHR get_semaphore_fd;
+    PFN_vkImportSemaphoreFdKHR import_semaphore_fd;
+    PFN_vkGetImageDrmFormatModifierPropertiesEXT get_image_drm_format_modifier_properties;
+
+    VkBool32 has_external_memory_fd_ext;
+    VkBool32 has_dma_buf_ext;
+    VkBool32 has_external_semaphore_fd_ext;
+    VkBool32 has_image_drm_format_modifier_ext;
+    VkBool32 timeline_semaphore;
+};
+
+static void clear_error(void) {
+    g_last_error[0] = '\0';
+}
+
+static void set_error(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_last_error, sizeof(g_last_error), fmt, ap);
+    va_end(ap);
+}
+
+static const char *vk_result_name(VkResult result) {
+    switch (result) {
+        case VK_SUCCESS: return "VK_SUCCESS";
+        case VK_NOT_READY: return "VK_NOT_READY";
+        case VK_TIMEOUT: return "VK_TIMEOUT";
+        case VK_EVENT_SET: return "VK_EVENT_SET";
+        case VK_EVENT_RESET: return "VK_EVENT_RESET";
+        case VK_INCOMPLETE: return "VK_INCOMPLETE";
+        case VK_ERROR_OUT_OF_HOST_MEMORY: return "VK_ERROR_OUT_OF_HOST_MEMORY";
+        case VK_ERROR_OUT_OF_DEVICE_MEMORY: return "VK_ERROR_OUT_OF_DEVICE_MEMORY";
+        case VK_ERROR_INITIALIZATION_FAILED: return "VK_ERROR_INITIALIZATION_FAILED";
+        case VK_ERROR_DEVICE_LOST: return "VK_ERROR_DEVICE_LOST";
+        case VK_ERROR_MEMORY_MAP_FAILED: return "VK_ERROR_MEMORY_MAP_FAILED";
+        case VK_ERROR_LAYER_NOT_PRESENT: return "VK_ERROR_LAYER_NOT_PRESENT";
+        case VK_ERROR_EXTENSION_NOT_PRESENT: return "VK_ERROR_EXTENSION_NOT_PRESENT";
+        case VK_ERROR_FEATURE_NOT_PRESENT: return "VK_ERROR_FEATURE_NOT_PRESENT";
+        case VK_ERROR_INCOMPATIBLE_DRIVER: return "VK_ERROR_INCOMPATIBLE_DRIVER";
+        case VK_ERROR_TOO_MANY_OBJECTS: return "VK_ERROR_TOO_MANY_OBJECTS";
+        case VK_ERROR_FORMAT_NOT_SUPPORTED: return "VK_ERROR_FORMAT_NOT_SUPPORTED";
+        case VK_ERROR_FRAGMENTED_POOL: return "VK_ERROR_FRAGMENTED_POOL";
+        case VK_ERROR_UNKNOWN: return "VK_ERROR_UNKNOWN";
+        case VK_ERROR_OUT_OF_POOL_MEMORY: return "VK_ERROR_OUT_OF_POOL_MEMORY";
+        case VK_ERROR_INVALID_EXTERNAL_HANDLE: return "VK_ERROR_INVALID_EXTERNAL_HANDLE";
+        case VK_ERROR_FRAGMENTATION: return "VK_ERROR_FRAGMENTATION";
+        case VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS: return "VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS";
+        case VK_ERROR_VALIDATION_FAILED: return "VK_ERROR_VALIDATION_FAILED";
+        default: return "VK_ERROR_<unknown>";
+    }
+}
+
+static VkBool32 has_device_extension(VkPhysicalDevice physical_device, const char *name) {
+    uint32_t count = 0;
+    if (vkEnumerateDeviceExtensionProperties(physical_device, NULL, &count, NULL) != VK_SUCCESS || count == 0) {
+        return VK_FALSE;
+    }
+    VkExtensionProperties *props = (VkExtensionProperties *)calloc(count, sizeof(*props));
+    if (!props) {
+        return VK_FALSE;
+    }
+    VkBool32 found = VK_FALSE;
+    if (vkEnumerateDeviceExtensionProperties(physical_device, NULL, &count, props) == VK_SUCCESS) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (strcmp(props[i].extensionName, name) == 0) {
+                found = VK_TRUE;
+                break;
+            }
+        }
+    }
+    free(props);
+    return found;
+}
+
+static VkBool32 drm_modifier_plane_count(const vkshare_device_t *device,
+                                         VkFormat format,
+                                         uint64_t modifier,
+                                         uint32_t *out_plane_count) {
+    VkDrmFormatModifierPropertiesListEXT modifier_list = {
+        .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
+    };
+    VkFormatProperties2 format_properties = {
+        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+        .pNext = &modifier_list,
+    };
+    vkGetPhysicalDeviceFormatProperties2(device->physical_device, format, &format_properties);
+    uint32_t count = modifier_list.drmFormatModifierCount;
+    if (count == 0) {
+        return VK_FALSE;
+    }
+    VkDrmFormatModifierPropertiesEXT *modifiers =
+        (VkDrmFormatModifierPropertiesEXT *)calloc(count, sizeof(*modifiers));
+    if (!modifiers) {
+        return VK_FALSE;
+    }
+    modifier_list.drmFormatModifierCount = count;
+    modifier_list.pDrmFormatModifierProperties = modifiers;
+    memset(&format_properties, 0, sizeof(format_properties));
+    format_properties.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+    format_properties.pNext = &modifier_list;
+    vkGetPhysicalDeviceFormatProperties2(device->physical_device, format, &format_properties);
+    VkBool32 found = VK_FALSE;
+    for (uint32_t i = 0; i < modifier_list.drmFormatModifierCount; ++i) {
+        if (modifiers[i].drmFormatModifier == modifier) {
+            *out_plane_count = modifiers[i].drmFormatModifierPlaneCount;
+            found = VK_TRUE;
+            break;
+        }
+    }
+    free(modifiers);
+    return found;
+}
+
+static VkImageAspectFlagBits format_aspect(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_D16_UNORM:
+        case VK_FORMAT_X8_D24_UNORM_PACK32:
+        case VK_FORMAT_D32_SFLOAT:
+        case VK_FORMAT_D16_UNORM_S8_UINT:
+        case VK_FORMAT_D24_UNORM_S8_UINT:
+        case VK_FORMAT_D32_SFLOAT_S8_UINT:
+            return VK_IMAGE_ASPECT_DEPTH_BIT;
+        case VK_FORMAT_S8_UINT:
+            return VK_IMAGE_ASPECT_STENCIL_BIT;
+        default:
+            return VK_IMAGE_ASPECT_COLOR_BIT;
+    }
+}
+
+static VkResult map_image_handle_type(vkshare_handle_type_t handle_type,
+                                      VkExternalMemoryHandleTypeFlagBits *out_bit) {
+    switch (handle_type) {
+        case VKSHARE_HANDLE_DMA_BUF:
+            *out_bit = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            return VK_SUCCESS;
+        case VKSHARE_HANDLE_OPAQUE_FD:
+            *out_bit = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+            return VK_SUCCESS;
+        default:
+            set_error("unknown handle type %d (expected VKSHARE_HANDLE_DMA_BUF or VKSHARE_HANDLE_OPAQUE_FD)",
+                      (int)handle_type);
+            return VK_ERROR_INITIALIZATION_FAILED;
+    }
+}
+
+static VkResult validate_image_info_common(const vkshare_device_t *device,
+                                           const vkshare_image_info_t *info,
+                                           VkBool32 allow_auto_modifier) {
+    VkExternalMemoryHandleTypeFlagBits handle_bit;
+    if (!device || !info) {
+        set_error("device and info must not be NULL");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (info->width == 0 || info->height == 0) {
+        set_error("image extent must be non-zero (got %ux%u)", info->width, info->height);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (info->format == VK_FORMAT_UNDEFINED) {
+        set_error("image format must not be VK_FORMAT_UNDEFINED");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (info->usage == 0) {
+        set_error("image usage must include at least one VkImageUsageFlagBits");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (info->tiling != VK_IMAGE_TILING_LINEAR &&
+        info->tiling != VK_IMAGE_TILING_OPTIMAL &&
+        info->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+        set_error("unsupported image tiling %d (expected LINEAR, OPTIMAL, or DRM_FORMAT_MODIFIER_EXT)",
+                  (int)info->tiling);
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    if (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+        if (info->drm_modifier == VKSHARE_DRM_MODIFIER_AUTO && !allow_auto_modifier) {
+            set_error("DRM_FORMAT_MODIFIER_EXT tiling requires an explicit modifier here; "
+                      "resolve VKSHARE_DRM_MODIFIER_AUTO with vkshare_find_drm_modifier() first");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    } else if (info->drm_modifier != 0) {
+        set_error("drm_modifier must be 0 unless tiling is VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkResult r = map_image_handle_type(info->handle_type, &handle_bit);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    if (info->memory_type_index != VKSHARE_INVALID_MEMORY_TYPE &&
+        info->memory_type_index >= device->memory_properties.memoryTypeCount) {
+        set_error("memory_type_index %u is out of range (device has %u memory types)",
+                  info->memory_type_index, device->memory_properties.memoryTypeCount);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    return VK_SUCCESS;
+}
+
+static VkResult query_image_support_impl(const vkshare_device_t *device,
+                                         const vkshare_image_info_t *info,
+                                         VkExternalMemoryFeatureFlags *out_features) {
+    VkExternalMemoryHandleTypeFlagBits handle_bit;
+    VkResult r = map_image_handle_type(info->handle_type, &handle_bit);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    *out_features = 0;
+    if (info->handle_type == VKSHARE_HANDLE_DMA_BUF && !device->has_dma_buf_ext) {
+        return VK_SUCCESS;
+    }
+    if (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+        if (!device->has_image_drm_format_modifier_ext) {
+            return VK_SUCCESS;
+        }
+        if (info->drm_modifier != VKSHARE_DRM_MODIFIER_AUTO) {
+            uint32_t plane_count = 0;
+            if (!drm_modifier_plane_count(device, info->format, info->drm_modifier, &plane_count)) {
+                return VK_SUCCESS;
+            }
+            if (plane_count != 1) {
+                set_error("DRM modifier 0x%llx requires %u memory planes; vkshare supports single-plane "
+                          "DRM modifiers only",
+                          (unsigned long long)info->drm_modifier, plane_count);
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            }
+        }
+    }
+
+    VkPhysicalDeviceExternalImageFormatInfo external_info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+        .handleType = handle_bit,
+    };
+    VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifier_info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+        .drmFormatModifier = info->drm_modifier,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkPhysicalDeviceImageFormatInfo2 format_info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+        .format = info->format,
+        .type = VK_IMAGE_TYPE_2D,
+        .tiling = info->tiling,
+        .usage = info->usage,
+        .flags = info->flags,
+    };
+    if (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+        format_info.pNext = &modifier_info;
+        modifier_info.pNext = &external_info;
+    } else {
+        format_info.pNext = &external_info;
+    }
+
+    VkExternalImageFormatProperties external_properties = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
+    };
+    VkImageFormatProperties2 format_properties = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+        .pNext = &external_properties,
+    };
+    r = vkGetPhysicalDeviceImageFormatProperties2(device->physical_device, &format_info, &format_properties);
+    if (r == VK_ERROR_FORMAT_NOT_SUPPORTED) {
+        return VK_SUCCESS;
+    }
+    if (r != VK_SUCCESS) {
+        set_error("vkGetPhysicalDeviceImageFormatProperties2 failed (%s)", vk_result_name(r));
+        return r;
+    }
+    *out_features = external_properties.externalMemoryProperties.externalMemoryFeatures;
+    return VK_SUCCESS;
+}
+
+static VkResult choose_memory_type(const vkshare_device_t *device,
+                                   const VkMemoryRequirements *requirements,
+                                   uint32_t requested,
+                                   uint32_t *out_index) {
+    if (requirements->memoryTypeBits == 0) {
+        set_error("image memory requirements returned an empty memoryTypeBits mask");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (requested != VKSHARE_INVALID_MEMORY_TYPE) {
+        if (requested >= device->memory_properties.memoryTypeCount ||
+            (requirements->memoryTypeBits & (1u << requested)) == 0) {
+            set_error("memory_type_index %u is not allowed by this image's memory requirements (bits=0x%x)",
+                      requested, requirements->memoryTypeBits);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        *out_index = requested;
+        return VK_SUCCESS;
+    }
+
+    int32_t device_local = -1;
+    int32_t fallback = -1;
+    for (uint32_t i = 0; i < device->memory_properties.memoryTypeCount; ++i) {
+        if ((requirements->memoryTypeBits & (1u << i)) == 0) {
+            continue;
+        }
+        if (fallback < 0) {
+            fallback = (int32_t)i;
+        }
+        if ((device->memory_properties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+            device_local = (int32_t)i;
+            break;
+        }
+    }
+    *out_index = (uint32_t)(device_local >= 0 ? device_local : fallback);
+    return VK_SUCCESS;
+}
+
+static VkResult create_external_image(const vkshare_device_t *device,
+                                      const vkshare_image_info_t *info,
+                                      VkExternalMemoryHandleTypeFlagBits handle_bit,
+                                      VkImage *out_image,
+                                      uint64_t *out_modifier) {
+    VkExternalMemoryImageCreateInfo external_info = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+        .handleTypes = handle_bit,
+    };
+    VkImageDrmFormatModifierListCreateInfoEXT modifier_info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+        .drmFormatModifierCount = 1,
+        .pDrmFormatModifiers = &info->drm_modifier,
+    };
+    if (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+        if (!device->get_image_drm_format_modifier_properties) {
+            set_error("DRM format modifier tiling requires VK_EXT_image_drm_format_modifier enabled on the device");
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
+        external_info.pNext = &modifier_info;
+    }
+
+    VkImageCreateInfo image_info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .pNext = &external_info,
+        .flags = info->flags,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = info->format,
+        .extent = {info->width, info->height, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = info->tiling,
+        .usage = info->usage,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    VkImage image = VK_NULL_HANDLE;
+    VkResult r = vkCreateImage(device->device, &image_info, NULL, &image);
+    if (r != VK_SUCCESS) {
+        set_error("vkCreateImage failed (%s)", vk_result_name(r));
+        return r;
+    }
+
+    uint64_t actual_modifier = 0;
+    if (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+        VkImageDrmFormatModifierPropertiesEXT properties = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT,
+        };
+        r = device->get_image_drm_format_modifier_properties(device->device, image, &properties);
+        if (r != VK_SUCCESS) {
+            set_error("vkGetImageDrmFormatModifierPropertiesEXT failed (%s)", vk_result_name(r));
+            vkDestroyImage(device->device, image, NULL);
+            return r;
+        }
+        if (properties.drmFormatModifier != info->drm_modifier) {
+            set_error("driver selected DRM modifier 0x%llx instead of requested 0x%llx",
+                      (unsigned long long)properties.drmFormatModifier,
+                      (unsigned long long)info->drm_modifier);
+            vkDestroyImage(device->device, image, NULL);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        actual_modifier = properties.drmFormatModifier;
+    }
+    *out_image = image;
+    *out_modifier = actual_modifier;
+    return VK_SUCCESS;
+}
+
+static void get_image_memory_requirements(const vkshare_device_t *device,
+                                          VkImage image,
+                                          VkMemoryRequirements *out_requirements) {
+    VkImageMemoryRequirementsInfo2 requirements_info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+        .image = image,
+    };
+    VkMemoryDedicatedRequirements dedicated_requirements = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS,
+    };
+    VkMemoryRequirements2 requirements = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+        .pNext = &dedicated_requirements,
+    };
+    vkGetImageMemoryRequirements2(device->device, &requirements_info, &requirements);
+    *out_requirements = requirements.memoryRequirements;
+}
+
+static void fill_image_record(const vkshare_device_t *device,
+                              const vkshare_image_info_t *info,
+                              VkImage image,
+                              VkDeviceMemory memory,
+                              VkDeviceSize allocation_size,
+                              uint32_t memory_type_index,
+                              uint64_t modifier,
+                              vkshare_image_t *out_image) {
+    VkDeviceSize offset = 0;
+    VkDeviceSize size = allocation_size;
+    VkDeviceSize row_pitch = 0;
+    if (info->tiling == VK_IMAGE_TILING_LINEAR ||
+        info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+        VkImageSubresource subresource = {
+            .aspectMask = info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
+                              ? VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT
+                              : format_aspect(info->format),
+            .mipLevel = 0,
+            .arrayLayer = 0,
+        };
+        VkSubresourceLayout layout = {0};
+        vkGetImageSubresourceLayout(device->device, image, &subresource, &layout);
+        offset = layout.offset;
+        row_pitch = layout.rowPitch;
+        if (layout.size != 0) {
+            size = layout.size;
+        }
+    }
+    memset(out_image, 0, sizeof(*out_image));
+    out_image->image = image;
+    out_image->memory = memory;
+    out_image->allocation_size = allocation_size;
+    out_image->offset = offset;
+    out_image->size = size;
+    out_image->row_pitch = row_pitch;
+    out_image->format = info->format;
+    out_image->tiling = info->tiling;
+    out_image->drm_modifier = modifier;
+    out_image->width = info->width;
+    out_image->height = info->height;
+    out_image->memory_type_index = memory_type_index;
+}
+
+const char *vkshare_last_error(void) {
+    return g_last_error;
+}
+
+VkResult vkshare_device_create(VkInstance instance,
+                               VkPhysicalDevice physical_device,
+                               VkDevice device,
+                               vkshare_device_t **out_device) {
+    clear_error();
+    if (!out_device) {
+        set_error("out_device must not be NULL");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    *out_device = NULL;
+    if (instance == VK_NULL_HANDLE || physical_device == VK_NULL_HANDLE || device == VK_NULL_HANDLE) {
+        set_error("instance, physical_device, and device must be valid non-null handles");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    vkshare_device_t *ctx = (vkshare_device_t *)calloc(1, sizeof(*ctx));
+    if (!ctx) {
+        set_error("out of host memory allocating vkshare_device_t");
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    ctx->instance = instance;
+    ctx->physical_device = physical_device;
+    ctx->device = device;
+    vkGetPhysicalDeviceMemoryProperties(physical_device, &ctx->memory_properties);
+
+    ctx->get_memory_fd = (PFN_vkGetMemoryFdKHR)(void (*)(void))vkGetDeviceProcAddr(device, "vkGetMemoryFdKHR");
+    ctx->get_semaphore_fd =
+        (PFN_vkGetSemaphoreFdKHR)(void (*)(void))vkGetDeviceProcAddr(device, "vkGetSemaphoreFdKHR");
+    ctx->import_semaphore_fd =
+        (PFN_vkImportSemaphoreFdKHR)(void (*)(void))vkGetDeviceProcAddr(device, "vkImportSemaphoreFdKHR");
+    ctx->get_image_drm_format_modifier_properties =
+        (PFN_vkGetImageDrmFormatModifierPropertiesEXT)(void (*)(void))vkGetDeviceProcAddr(
+            device, "vkGetImageDrmFormatModifierPropertiesEXT");
+
+    ctx->has_external_memory_fd_ext =
+        has_device_extension(physical_device, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+    ctx->has_dma_buf_ext =
+        has_device_extension(physical_device, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+    ctx->has_external_semaphore_fd_ext =
+        has_device_extension(physical_device, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+    ctx->has_image_drm_format_modifier_ext =
+        has_device_extension(physical_device, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline_features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+    };
+    VkPhysicalDeviceFeatures2 features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &timeline_features,
+    };
+    vkGetPhysicalDeviceFeatures2(physical_device, &features);
+    ctx->timeline_semaphore = timeline_features.timelineSemaphore;
+
+    *out_device = ctx;
+    return VK_SUCCESS;
+}
+
+void vkshare_device_destroy(vkshare_device_t *device) {
+    free(device);
+}
+
+VkResult vkshare_device_caps(const vkshare_device_t *device, vkshare_caps_t *out_caps) {
+    clear_error();
+    if (!device || !out_caps) {
+        set_error("device and out_caps must not be NULL");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    memset(out_caps, 0, sizeof(*out_caps));
+    out_caps->external_memory_fd =
+        (VkBool32)(device->has_external_memory_fd_ext && device->get_memory_fd != NULL);
+    out_caps->external_semaphore_fd = (VkBool32)(device->has_external_semaphore_fd_ext &&
+                                                 device->get_semaphore_fd != NULL &&
+                                                 device->import_semaphore_fd != NULL);
+    out_caps->external_memory_dma_buf = device->has_dma_buf_ext;
+    out_caps->image_drm_format_modifier = (VkBool32)(device->has_image_drm_format_modifier_ext &&
+                                                     device->get_image_drm_format_modifier_properties != NULL);
+    out_caps->timeline_semaphore = device->timeline_semaphore;
+
+    VkPhysicalDeviceExternalBufferInfo buffer_info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    };
+    VkExternalBufferProperties buffer_props = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES,
+    };
+    buffer_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    vkGetPhysicalDeviceExternalBufferProperties(device->physical_device, &buffer_info, &buffer_props);
+    out_caps->opaque_fd_buffer_export =
+        (VkBool32)((buffer_props.externalMemoryProperties.externalMemoryFeatures &
+                    VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0);
+    out_caps->opaque_fd_buffer_import =
+        (VkBool32)((buffer_props.externalMemoryProperties.externalMemoryFeatures &
+                    VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0);
+
+    if (device->has_dma_buf_ext) {
+        buffer_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        memset(&buffer_props, 0, sizeof(buffer_props));
+        buffer_props.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+        vkGetPhysicalDeviceExternalBufferProperties(device->physical_device, &buffer_info, &buffer_props);
+        out_caps->dma_buf_buffer_export =
+            (VkBool32)((buffer_props.externalMemoryProperties.externalMemoryFeatures &
+                        VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0);
+        out_caps->dma_buf_buffer_import =
+            (VkBool32)((buffer_props.externalMemoryProperties.externalMemoryFeatures &
+                        VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0);
+    }
+
+    VkPhysicalDeviceExternalSemaphoreInfo semaphore_info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+        .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
+    };
+    VkExternalSemaphoreProperties semaphore_props = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES,
+    };
+    vkGetPhysicalDeviceExternalSemaphoreProperties(device->physical_device, &semaphore_info, &semaphore_props);
+    out_caps->semaphore_opaque_fd_export =
+        (VkBool32)((semaphore_props.externalSemaphoreFeatures &
+                    VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) != 0);
+    out_caps->semaphore_opaque_fd_import =
+        (VkBool32)((semaphore_props.externalSemaphoreFeatures &
+                    VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT) != 0);
+    return VK_SUCCESS;
+}
+
+VkResult vkshare_query_image_support(const vkshare_device_t *device,
+                                     const vkshare_image_info_t *info,
+                                     VkExternalMemoryFeatureFlags *out_features) {
+    clear_error();
+    if (!out_features) {
+        set_error("out_features must not be NULL");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkResult r = validate_image_info_common(device, info, VK_FALSE);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    return query_image_support_impl(device, info, out_features);
+}
+
+VkResult vkshare_find_drm_modifier(const vkshare_device_t *device,
+                                   VkFormat format,
+                                   VkImageUsageFlags usage,
+                                   vkshare_handle_type_t handle_type,
+                                   VkExternalMemoryFeatureFlags required_features,
+                                   VkBool32 prefer_linear,
+                                   uint64_t *out_modifier) {
+    clear_error();
+    if (!device || !out_modifier) {
+        set_error("device and out_modifier must not be NULL");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (format == VK_FORMAT_UNDEFINED || usage == 0) {
+        set_error("format must not be undefined and usage must be non-zero");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkExternalMemoryHandleTypeFlagBits handle_bit;
+    VkResult r = map_image_handle_type(handle_type, &handle_bit);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    if (handle_type == VKSHARE_HANDLE_DMA_BUF && !device->has_dma_buf_ext) {
+        set_error("DMA-BUF images require VK_EXT_external_memory_dma_buf (not advertised by this device)");
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    if (!device->has_image_drm_format_modifier_ext || !device->get_image_drm_format_modifier_properties) {
+        set_error("DRM format modifier images require VK_EXT_image_drm_format_modifier enabled on the device");
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    if (required_features == 0) {
+        required_features = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+    }
+
+    VkDrmFormatModifierPropertiesListEXT modifier_list = {
+        .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
+    };
+    VkFormatProperties2 format_properties = {
+        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+        .pNext = &modifier_list,
+    };
+    vkGetPhysicalDeviceFormatProperties2(device->physical_device, format, &format_properties);
+    uint32_t count = modifier_list.drmFormatModifierCount;
+    if (count == 0) {
+        set_error("device reports no DRM format modifiers for format %d", (int)format);
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    VkDrmFormatModifierPropertiesEXT *modifiers =
+        (VkDrmFormatModifierPropertiesEXT *)calloc(count, sizeof(*modifiers));
+    if (!modifiers) {
+        set_error("out of host memory enumerating DRM format modifiers");
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    modifier_list.drmFormatModifierCount = count;
+    modifier_list.pDrmFormatModifierProperties = modifiers;
+    memset(&format_properties, 0, sizeof(format_properties));
+    format_properties.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+    format_properties.pNext = &modifier_list;
+    vkGetPhysicalDeviceFormatProperties2(device->physical_device, format, &format_properties);
+    if (modifier_list.drmFormatModifierCount == 0) {
+        set_error("device returned zero DRM format modifiers on second query for format %d", (int)format);
+        free(modifiers);
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    count = modifier_list.drmFormatModifierCount;
+
+    uint64_t found = VKSHARE_DRM_MODIFIER_AUTO;
+    for (int pass = 0; pass < 2 && found == VKSHARE_DRM_MODIFIER_AUTO; ++pass) {
+        for (uint32_t i = 0; i < count; ++i) {
+            uint64_t candidate = modifiers[i].drmFormatModifier;
+            if (pass == 0 && (!prefer_linear || candidate != VKSHARE_DRM_MODIFIER_LINEAR)) {
+                continue;
+            }
+            if (pass == 1 && prefer_linear && candidate == VKSHARE_DRM_MODIFIER_LINEAR) {
+                continue;
+            }
+            if (modifiers[i].drmFormatModifierPlaneCount != 1) {
+                continue;
+            }
+            vkshare_image_info_t probe = {
+                .width = 1,
+                .height = 1,
+                .format = format,
+                .usage = usage,
+                .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+                .drm_modifier = candidate,
+                .handle_type = handle_type,
+                .memory_type_index = VKSHARE_INVALID_MEMORY_TYPE,
+                .flags = 0,
+            };
+            VkExternalMemoryFeatureFlags features = 0;
+            r = query_image_support_impl(device, &probe, &features);
+            if (r == VK_SUCCESS && (features & required_features) == required_features) {
+                found = candidate;
+                break;
+            }
+        }
+    }
+    free(modifiers);
+    if (found == VKSHARE_DRM_MODIFIER_AUTO) {
+        set_error("no DRM format modifier supports format %d, usage 0x%x, handle type %d, features 0x%x",
+                  (int)format, usage, (int)handle_type, required_features);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    *out_modifier = found;
+    return VK_SUCCESS;
+}
+
+VkResult vkshare_export_image(const vkshare_device_t *device,
+                              const vkshare_image_info_t *in_info,
+                              vkshare_image_t *out_image,
+                              int *out_fd) {
+    clear_error();
+    if (!out_image || !out_fd) {
+        set_error("out_image and out_fd must not be NULL");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    memset(out_image, 0, sizeof(*out_image));
+    *out_fd = -1;
+    VkResult r = validate_image_info_common(device, in_info, VK_TRUE);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    if (!device->has_external_memory_fd_ext || !device->get_memory_fd) {
+        set_error("externally shareable images require VK_KHR_external_memory_fd enabled on the device");
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    if (in_info->handle_type == VKSHARE_HANDLE_DMA_BUF && !device->has_dma_buf_ext) {
+        set_error("DMA-BUF images require VK_EXT_external_memory_dma_buf enabled on the device");
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    if (in_info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+        !device->get_image_drm_format_modifier_properties) {
+        set_error("DRM format modifier tiling requires VK_EXT_image_drm_format_modifier enabled on the device");
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+
+    vkshare_image_info_t info = *in_info;
+    if (info.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+        info.drm_modifier == VKSHARE_DRM_MODIFIER_AUTO) {
+        r = vkshare_find_drm_modifier(device, info.format, info.usage, info.handle_type,
+                                      VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT, VK_TRUE, &info.drm_modifier);
+        if (r != VK_SUCCESS) {
+            return r;
+        }
+    }
+
+    if (info.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+        uint32_t plane_count = 0;
+        if (!drm_modifier_plane_count(device, info.format, info.drm_modifier, &plane_count)) {
+            set_error("DRM modifier 0x%llx is not advertised for format %d",
+                      (unsigned long long)info.drm_modifier, (int)info.format);
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        if (plane_count != 1) {
+            set_error("DRM modifier 0x%llx requires %u memory planes; vkshare supports single-plane "
+                      "DRM modifiers only",
+                      (unsigned long long)info.drm_modifier, plane_count);
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+    }
+
+    VkExternalMemoryFeatureFlags features = 0;
+    r = query_image_support_impl(device, &info, &features);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    if ((features & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) == 0) {
+        if (info.handle_type == VKSHARE_HANDLE_DMA_BUF &&
+            info.tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+            set_error("this image configuration is not exportable; on drivers such as RADV, DMA-BUF "
+                      "images require VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT "
+                      "(use vkshare_find_drm_modifier or VKSHARE_DRM_MODIFIER_AUTO)");
+        } else {
+            set_error("image configuration is not exportable (format=%d tiling=%d handle_type=%d features=0x%x)",
+                      (int)info.format, (int)info.tiling, (int)info.handle_type, features);
+        }
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+
+    VkExternalMemoryHandleTypeFlagBits handle_bit;
+    r = map_image_handle_type(info.handle_type, &handle_bit);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    VkImage image = VK_NULL_HANDLE;
+    uint64_t modifier = 0;
+    r = create_external_image(device, &info, handle_bit, &image, &modifier);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+
+    VkMemoryRequirements requirements;
+    get_image_memory_requirements(device, image, &requirements);
+    uint32_t memory_type_index = 0;
+    r = choose_memory_type(device, &requirements, info.memory_type_index, &memory_type_index);
+    if (r != VK_SUCCESS) {
+        vkDestroyImage(device->device, image, NULL);
+        return r;
+    }
+
+    VkMemoryDedicatedAllocateInfo dedicated = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .image = image,
+    };
+    VkExportMemoryAllocateInfo export_info = {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+        .pNext = &dedicated,
+        .handleTypes = handle_bit,
+    };
+    VkMemoryAllocateInfo allocate_info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &export_info,
+        .allocationSize = requirements.size,
+        .memoryTypeIndex = memory_type_index,
+    };
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    r = vkAllocateMemory(device->device, &allocate_info, NULL, &memory);
+    if (r != VK_SUCCESS) {
+        set_error("vkAllocateMemory (exportable image) failed (%s)", vk_result_name(r));
+        vkDestroyImage(device->device, image, NULL);
+        return r;
+    }
+    r = vkBindImageMemory(device->device, image, memory, 0);
+    if (r != VK_SUCCESS) {
+        set_error("vkBindImageMemory failed (%s)", vk_result_name(r));
+        vkFreeMemory(device->device, memory, NULL);
+        vkDestroyImage(device->device, image, NULL);
+        return r;
+    }
+
+    VkMemoryGetFdInfoKHR get_fd_info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+        .memory = memory,
+        .handleType = handle_bit,
+    };
+    int fd = -1;
+    r = device->get_memory_fd(device->device, &get_fd_info, &fd);
+    if (r != VK_SUCCESS) {
+        set_error("vkGetMemoryFdKHR failed (%s)", vk_result_name(r));
+        vkFreeMemory(device->device, memory, NULL);
+        vkDestroyImage(device->device, image, NULL);
+        return r;
+    }
+
+    fill_image_record(device, &info, image, memory, requirements.size, memory_type_index, modifier, out_image);
+    *out_fd = fd;
+    return VK_SUCCESS;
+}
+
+VkResult vkshare_import_image(const vkshare_device_t *device,
+                              const vkshare_image_info_t *in_info,
+                              int fd,
+                              vkshare_image_t *out_image) {
+    clear_error();
+    if (!out_image) {
+        set_error("out_image must not be NULL");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    memset(out_image, 0, sizeof(*out_image));
+    if (fd < 0) {
+        set_error("fd must be a valid non-negative file descriptor (got %d)", fd);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    VkResult r = validate_image_info_common(device, in_info, VK_FALSE);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    if (!device->has_external_memory_fd_ext) {
+        set_error("importing external memory requires VK_KHR_external_memory_fd enabled on the device");
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    if (in_info->handle_type == VKSHARE_HANDLE_DMA_BUF && !device->has_dma_buf_ext) {
+        set_error("DMA-BUF images require VK_EXT_external_memory_dma_buf enabled on the device");
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    if (in_info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+        !device->get_image_drm_format_modifier_properties) {
+        set_error("DRM format modifier tiling requires VK_EXT_image_drm_format_modifier enabled on the device");
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+
+    const vkshare_image_info_t *info = in_info;
+    if (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+        uint32_t plane_count = 0;
+        if (!drm_modifier_plane_count(device, info->format, info->drm_modifier, &plane_count)) {
+            set_error("DRM modifier 0x%llx is not advertised for format %d",
+                      (unsigned long long)info->drm_modifier, (int)info->format);
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        if (plane_count != 1) {
+            set_error("DRM modifier 0x%llx requires %u memory planes; vkshare supports single-plane "
+                      "DRM modifiers only",
+                      (unsigned long long)info->drm_modifier, plane_count);
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+    }
+
+    VkExternalMemoryFeatureFlags features = 0;
+    r = query_image_support_impl(device, info, &features);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    if ((features & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) == 0) {
+        set_error("image configuration is not importable (format=%d tiling=%d handle_type=%d features=0x%x)",
+                  (int)info->format, (int)info->tiling, (int)info->handle_type, features);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+
+    VkExternalMemoryHandleTypeFlagBits handle_bit;
+    r = map_image_handle_type(info->handle_type, &handle_bit);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    VkImage image = VK_NULL_HANDLE;
+    uint64_t modifier = 0;
+    r = create_external_image(device, info, handle_bit, &image, &modifier);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+
+    VkMemoryRequirements requirements;
+    get_image_memory_requirements(device, image, &requirements);
+    uint32_t memory_type_index = 0;
+    r = choose_memory_type(device, &requirements, info->memory_type_index, &memory_type_index);
+    if (r != VK_SUCCESS) {
+        vkDestroyImage(device->device, image, NULL);
+        return r;
+    }
+
+    int dup_fd = dup(fd);
+    if (dup_fd < 0) {
+        set_error("dup(%d) failed: %s", fd, strerror(errno));
+        vkDestroyImage(device->device, image, NULL);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+
+    VkMemoryDedicatedAllocateInfo dedicated = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .image = image,
+    };
+    VkImportMemoryFdInfoKHR import_info = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+        .pNext = &dedicated,
+        .handleType = handle_bit,
+        .fd = dup_fd,
+    };
+    VkMemoryAllocateInfo allocate_info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &import_info,
+        .allocationSize = requirements.size,
+        .memoryTypeIndex = memory_type_index,
+    };
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    r = vkAllocateMemory(device->device, &allocate_info, NULL, &memory);
+    if (r != VK_SUCCESS) {
+        set_error("vkAllocateMemory (imported image) failed (%s)", vk_result_name(r));
+        close(dup_fd);
+        vkDestroyImage(device->device, image, NULL);
+        return r;
+    }
+    r = vkBindImageMemory(device->device, image, memory, 0);
+    if (r != VK_SUCCESS) {
+        set_error("vkBindImageMemory failed (%s)", vk_result_name(r));
+        vkFreeMemory(device->device, memory, NULL);
+        vkDestroyImage(device->device, image, NULL);
+        return r;
+    }
+
+    fill_image_record(device, info, image, memory, requirements.size, memory_type_index, modifier, out_image);
+    return VK_SUCCESS;
+}
+
+void vkshare_image_destroy(const vkshare_device_t *device, vkshare_image_t *image) {
+    if (!device || !image) {
+        return;
+    }
+    if (image->image != VK_NULL_HANDLE) {
+        vkDestroyImage(device->device, image->image, NULL);
+    }
+    if (image->memory != VK_NULL_HANDLE) {
+        vkFreeMemory(device->device, image->memory, NULL);
+    }
+    memset(image, 0, sizeof(*image));
+}
+
+static VkResult validate_semaphore_info(const vkshare_device_t *device,
+                                        const vkshare_semaphore_info_t *info,
+                                        VkBool32 for_import) {
+    if (!device || !info) {
+        set_error("device and info must not be NULL");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (info->handle_type != VKSHARE_HANDLE_OPAQUE_FD) {
+        set_error("external semaphores currently support VKSHARE_HANDLE_OPAQUE_FD only");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!device->has_external_semaphore_fd_ext ||
+        !device->get_semaphore_fd ||
+        !device->import_semaphore_fd) {
+        set_error("external semaphores require VK_KHR_external_semaphore_fd enabled on the device");
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    if (info->timeline && !device->timeline_semaphore) {
+        set_error("timeline semaphores are not supported by this Vulkan device");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (info->timeline && for_import && info->initial_value != 0) {
+        set_error("imported timeline semaphores require initial_value == 0");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    return VK_SUCCESS;
+}
+
+VkResult vkshare_export_semaphore(const vkshare_device_t *device,
+                                  const vkshare_semaphore_info_t *info,
+                                  vkshare_semaphore_t *out_semaphore,
+                                  int *out_fd) {
+    clear_error();
+    if (!out_semaphore || !out_fd) {
+        set_error("out_semaphore and out_fd must not be NULL");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    memset(out_semaphore, 0, sizeof(*out_semaphore));
+    *out_fd = -1;
+    VkResult r = validate_semaphore_info(device, info, VK_FALSE);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+
+    VkSemaphoreTypeCreateInfo type_info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        .semaphoreType = info->timeline ? VK_SEMAPHORE_TYPE_TIMELINE : VK_SEMAPHORE_TYPE_BINARY,
+        .initialValue = info->timeline ? info->initial_value : 0,
+    };
+    VkExportSemaphoreCreateInfo export_info = {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
+    };
+    VkSemaphoreCreateInfo create_info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        .pNext = &export_info,
+    };
+    if (info->timeline) {
+        export_info.pNext = &type_info;
+    }
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+    r = vkCreateSemaphore(device->device, &create_info, NULL, &semaphore);
+    if (r != VK_SUCCESS) {
+        set_error("vkCreateSemaphore (exportable) failed (%s)", vk_result_name(r));
+        return r;
+    }
+    VkSemaphoreGetFdInfoKHR get_fd_info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+        .semaphore = semaphore,
+        .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
+    };
+    int fd = -1;
+    r = device->get_semaphore_fd(device->device, &get_fd_info, &fd);
+    if (r != VK_SUCCESS) {
+        set_error("vkGetSemaphoreFdKHR failed (%s)", vk_result_name(r));
+        vkDestroySemaphore(device->device, semaphore, NULL);
+        return r;
+    }
+    out_semaphore->semaphore = semaphore;
+    out_semaphore->timeline = info->timeline;
+    *out_fd = fd;
+    return VK_SUCCESS;
+}
+
+VkResult vkshare_import_semaphore(const vkshare_device_t *device,
+                                  const vkshare_semaphore_info_t *info,
+                                  int fd,
+                                  vkshare_semaphore_t *out_semaphore) {
+    clear_error();
+    if (!out_semaphore) {
+        set_error("out_semaphore must not be NULL");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    memset(out_semaphore, 0, sizeof(*out_semaphore));
+    if (fd < 0) {
+        set_error("fd must be a valid non-negative file descriptor (got %d)", fd);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    VkResult r = validate_semaphore_info(device, info, VK_TRUE);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+
+    VkSemaphoreTypeCreateInfo type_info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        .semaphoreType = info->timeline ? VK_SEMAPHORE_TYPE_TIMELINE : VK_SEMAPHORE_TYPE_BINARY,
+        .initialValue = 0,
+    };
+    VkSemaphoreCreateInfo create_info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        .pNext = info->timeline ? &type_info : NULL,
+    };
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+    r = vkCreateSemaphore(device->device, &create_info, NULL, &semaphore);
+    if (r != VK_SUCCESS) {
+        set_error("vkCreateSemaphore (import target) failed (%s)", vk_result_name(r));
+        return r;
+    }
+    int dup_fd = dup(fd);
+    if (dup_fd < 0) {
+        set_error("dup(%d) failed: %s", fd, strerror(errno));
+        vkDestroySemaphore(device->device, semaphore, NULL);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    VkImportSemaphoreFdInfoKHR import_info = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+        .semaphore = semaphore,
+        .flags = 0,
+        .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
+        .fd = dup_fd,
+    };
+    r = device->import_semaphore_fd(device->device, &import_info);
+    if (r != VK_SUCCESS) {
+        set_error("vkImportSemaphoreFdKHR failed (%s); ensure the producer exported OPAQUE_FD "
+                  "with matching binary/timeline type", vk_result_name(r));
+        close(dup_fd);
+        vkDestroySemaphore(device->device, semaphore, NULL);
+        return r;
+    }
+    out_semaphore->semaphore = semaphore;
+    out_semaphore->timeline = info->timeline;
+    return VK_SUCCESS;
+}
+
+void vkshare_semaphore_destroy(const vkshare_device_t *device, vkshare_semaphore_t *semaphore) {
+    if (!device || !semaphore) {
+        return;
+    }
+    if (semaphore->semaphore != VK_NULL_HANDLE) {
+        vkDestroySemaphore(device->device, semaphore->semaphore, NULL);
+    }
+    memset(semaphore, 0, sizeof(*semaphore));
+}
