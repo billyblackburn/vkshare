@@ -255,6 +255,7 @@ static int count_open_fds(void) {
 }
 
 static int require_cloexec(int fd, const char *what) {
+    errno = 0;
     int flags = fcntl(fd, F_GETFD);
     if (flags < 0 || (flags & FD_CLOEXEC) == 0) {
         fprintf(stderr, "%s fd %d is not FD_CLOEXEC (flags=0x%x, errno=%d)\n", what, fd, flags, errno);

@@ -136,6 +136,22 @@ static VkBool32 drm_modifier_plane_count(const vkshare_device_t *device,
     return found;
 }
 
+static VkResult ensure_fd_cloexec(int fd, const char *what) {
+    errno = 0;
+    int flags = fcntl(fd, F_GETFD);
+    if (flags < 0) {
+        set_error("fcntl(F_GETFD) on exported %s fd %d failed: %s", what, fd, strerror(errno));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if ((flags & FD_CLOEXEC) == 0) {
+        if (fcntl(fd, F_SETFD, flags | FD_CLOEXEC) != 0) {
+            set_error("fcntl(F_SETFD, FD_CLOEXEC) on exported %s fd %d failed: %s", what, fd, strerror(errno));
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    return VK_SUCCESS;
+}
+
 static int dup_cloexec(int fd) {
     int out = -1;
 #ifdef F_DUPFD_CLOEXEC
@@ -874,6 +890,15 @@ VkResult vkshare_export_image(const vkshare_device_t *device,
         vkDestroyImage(device->device, image, NULL);
         return r;
     }
+    r = ensure_fd_cloexec(fd, "image");
+    if (r != VK_SUCCESS) {
+        if (fd >= 0) {
+            close(fd);
+        }
+        vkFreeMemory(device->device, memory, NULL);
+        vkDestroyImage(device->device, image, NULL);
+        return r;
+    }
 
     fill_image_record(device, &info, image, memory, requirements.size, memory_type_index, modifier, out_image);
     *out_fd = fd;
@@ -1096,6 +1121,14 @@ VkResult vkshare_export_semaphore(const vkshare_device_t *device,
     r = device->get_semaphore_fd(device->device, &get_fd_info, &fd);
     if (r != VK_SUCCESS) {
         set_error("vkGetSemaphoreFdKHR failed (%s)", vk_result_name(r));
+        vkDestroySemaphore(device->device, semaphore, NULL);
+        return r;
+    }
+    r = ensure_fd_cloexec(fd, "semaphore");
+    if (r != VK_SUCCESS) {
+        if (fd >= 0) {
+            close(fd);
+        }
         vkDestroySemaphore(device->device, semaphore, NULL);
         return r;
     }
