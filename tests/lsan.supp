@@ -1,0 +1,8 @@
+# One-time runtime/driver allocations outside vkshare (for example the libstdc++
+# emergency exception pool, Mesa/LLVM, and Vulkan loader initialization) are
+# intentionally never freed. Use with:
+#   LSAN_OPTIONS=suppressions=tests/lsan.supp
+leak:pthread_once
+leak:libstdc++
+leak:libLLVM
+leak:libvulkan

@@ -176,9 +176,11 @@ VKSHARE_API VkResult vkshare_export_image(const vkshare_device_t *device,
 
 /*
  * Import a Linux file descriptor into a shareable image on this device.
- * The fd is duplicated internally; the caller retains ownership of fd and may
- * close it after this call returns. out_image must be released with
- * vkshare_image_destroy().
+ * The fd is duplicated internally with FD_CLOEXEC; the caller retains ownership
+ * of fd and may close it after this call returns. When fstat reports a positive
+ * fd size smaller than the imported image's memory requirements, the import is
+ * rejected with VK_ERROR_INVALID_EXTERNAL_HANDLE and a descriptive error.
+ * out_image must be released with vkshare_image_destroy().
  */
 VKSHARE_API VkResult vkshare_import_image(const vkshare_device_t *device,
                                           const vkshare_image_info_t *info,
@@ -199,8 +201,9 @@ VKSHARE_API VkResult vkshare_export_semaphore(const vkshare_device_t *device,
 
 /*
  * Import an OPAQUE_FD external semaphore payload into this device.
- * The fd is duplicated internally; the caller retains ownership of fd.
- * Imported semaphores are not exportable; destroy with vkshare_semaphore_destroy().
+ * The fd is duplicated internally with FD_CLOEXEC; the caller retains ownership
+ * of fd. Imported semaphores are not exportable; destroy with
+ * vkshare_semaphore_destroy().
  */
 VKSHARE_API VkResult vkshare_import_semaphore(const vkshare_device_t *device,
                                               const vkshare_semaphore_info_t *info,

@@ -25,7 +25,9 @@ transitions, synchronization protocol, UI, and lifetime. `vkshare` never creates
 - **Shareable 2D images** —
   - `vkshare_export_image`: create an exportable image and return its `VkImage`,
     `VkDeviceMemory`, layout metadata (`row_pitch`, `offset`, `size`), and fd
-  - `vkshare_import_image`: import an fd into an app device (duplicates the fd internally)
+  - `vkshare_import_image`: import an fd into an app device (duplicates the fd with
+    `FD_CLOEXEC` internally; when `fstat` reports a positive fd size, it rejects an fd
+    that is too small for the requested layout — catching mismatched size/format metadata)
   - Handles `VKSHARE_HANDLE_DMA_BUF` and `VKSHARE_HANDLE_OPAQUE_FD`
   - Tiling: `VK_IMAGE_TILING_LINEAR`, `VK_IMAGE_TILING_OPTIMAL`, and
     `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT` (including automatic modifier selection on
@@ -66,25 +68,88 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DVulkan_LIBRARY=/usr/lib/x86_64-linux-gnu/libvulkan.so.1
 ```
 
-Run the end-to-end test with Khronos Validation Layers and/or Mesa Lavapipe:
+### Test ladder
+
+`ctest` builds and runs the full ladder (each test degrades gracefully when a driver or
+host lacks a capability; set `VKSHARE_REQUIRE_INTEROP=1` to make missing interop fail):
+
+1. **Single-process roundtrip** (`vkshare_test`): two logical `VkDevice`s on one physical
+   device; exports/imports DMA-BUF DRM-modifier images, copies a pattern, verifies exact
+   contents, checks `FD_CLOEXEC` on exported fds and rejects multi-plane modifiers.
+2. **Real cross-process IPC** (`vkshare_test --ipc`): forks and `exec`s a separate consumer
+   process; passes the image fd (and external semaphore fd when supported) over a
+   `SOCK_SEQPACKET` Unix socket with `SCM_RIGHTS` (received with `MSG_CMSG_CLOEXEC`); both
+   processes close their received/exported fds right after import/send; the consumer
+   verifies the pattern. Exercises metadata/stride transfer and catches hidden
+   same-process assumptions.
+3. **Semaphore ping-pong + Synchronization Validation** (`vkshare_test`): four GPU passes
+   alternating producer/consumer via binary and timeline external semaphores without
+   `vkDeviceWaitIdle`; verifies every intermediate readback. Run with
+   `VKSHARE_VALIDATION=1` to enable Khronos Synchronization Validation plus a debug
+   messenger that fails the test on any validation error.
+4. **FD leak & error stress** (`vkshare_test`): 1,000 export/import/destroy cycles with an
+   open-fd count assertion before/after, plus closed image/semaphore fd, mismatched size,
+   and mismatched format rejection (all required to fail with a non-empty
+   `vkshare_last_error()`).
+5. **Real GBM consumer** (`vkshare_gbm_demo`): when built with `libgbm` and a DRM render
+   node is present, allocates a headless GBM BO, imports its DMA-BUF fd through vkshare
+   into Vulkan, writes/reads a pattern, and verifies exact contents and stride metadata.
+
+Run the ladder with Khronos Validation Layers and/or Mesa Lavapipe:
 
 ```bash
-# Native GPU + validation layers
+# Native GPU + validation layers + synchronization validation
 VKSHARE_VALIDATION=1 \
 VK_ADD_LAYER_PATH=/usr/share/vulkan/explicit_layer.d \
-./build/vkshare_test
+ctest --test-dir build --output-on-failure
+
+# Direct IPC run
+VKSHARE_VALIDATION=1 VK_ADD_LAYER_PATH=/usr/share/vulkan/explicit_layer.d \
+./build/vkshare_test --ipc
 
 # Force Mesa Lavapipe and fail if no shareable image path works
 VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
 VKSHARE_REQUIRE_INTEROP=1 \
-./build/vkshare_test
+ctest --test-dir build --output-on-failure
 ```
 
-`vkshare_test` creates two logical `VkDevice`s on the first suitable physical device,
-exports an image on device A, imports it on device B, copies a known pixel pattern through
-the shared image, verifies exact contents, and exercises external `OPAQUE_FD` semaphores
-when the device supports them. It skips gracefully when a driver lacks the needed handle
-types unless `VKSHARE_REQUIRE_INTEROP=1` is set.
+### AddressSanitizer / LeakSanitizer
+
+```bash
+cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DVKSHARE_SANITIZE=ON
+cmake --build build-asan
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+LSAN_OPTIONS=suppressions=tests/lsan.supp \
+./build-asan/vkshare_test
+```
+
+`tests/lsan.supp` suppresses only one-time third-party runtime/driver initialization
+allocations (for example the libstdc++ emergency exception pool); vkshare allocations are
+not suppressed. `VKSHARE_SANITIZE=ON` adds ASan + UBSan to library and test targets.
+
+### GBM demo
+
+`vkshare_gbm_demo` is built automatically when `libgbm` (`libgbm.so.1`) is found. It uses
+`/dev/dri/renderD128` (or `$VKSHARE_DRM_RENDER_NODE`) and allocates a GBM BO with the
+DMA-BUF modifier returned by `vkshare_find_drm_modifier`; on systems without a DRM render
+node it prints `[skip]` and exits 0 (set `VKSHARE_REQUIRE_GBM=1` to fail instead).
+
+### NVIDIA / second-vendor check
+
+On an NVIDIA machine (RTX 5090 or GB10/DGX Spark), configure normally and run:
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+VKSHARE_VALIDATION=1 VKSHARE_REQUIRE_INTEROP=1 \
+LSAN_OPTIONS=suppressions=tests/lsan.supp \
+ctest --test-dir build --output-on-failure
+```
+
+NVIDIA often exposes different DRM-format-modifier/`row_pitch`/memory-type behavior than
+RADV; the IPC/ping-pong/stress tests print detected caps and fail loudly if a requested
+interop path is missing with `VKSHARE_REQUIRE_INTEROP=1`.
 
 ## Usage sketch
 

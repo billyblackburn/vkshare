@@ -7,6 +7,15 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 include(GNUInstallDirs)
 
+option(VKSHARE_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+if(VKSHARE_SANITIZE)
+    if(NOT CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        message(FATAL_ERROR "VKSHARE_SANITIZE requires GCC or Clang")
+    endif()
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+
 # Locate the Vulkan loader on common Linux layouts (Debian/Ubuntu multiarch,
 # Fedora/Arch/SteamOS, conda-forge) even when only libvulkan.so.1 is installed.
 set(VKSHARE_LIB_HINTS
@@ -68,4 +77,24 @@ if(VKSHARE_BUILD_TESTS)
         endif()
     endif()
     add_test(NAME vkshare_test COMMAND vkshare_test)
+    add_test(NAME vkshare_ipc_test COMMAND vkshare_test --ipc)
+
+    option(VKSHARE_BUILD_GBM_DEMO "Build the optional GBM DMA-BUF import demo" ON)
+    if(VKSHARE_BUILD_GBM_DEMO)
+        find_library(VKSHARE_GBM_LIBRARY
+            NAMES gbm libgbm.so.1
+            HINTS ${VKSHARE_LIB_HINTS}
+        )
+        if(VKSHARE_GBM_LIBRARY)
+            add_executable(vkshare_gbm_demo examples/vkshare_gbm_demo.c)
+            target_link_libraries(vkshare_gbm_demo PRIVATE vkshare Vulkan::Vulkan ${VKSHARE_GBM_LIBRARY})
+            if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+                target_compile_options(vkshare_gbm_demo PRIVATE -Wall -Wextra)
+                if(UNIX AND NOT APPLE)
+                    target_link_options(vkshare_gbm_demo PRIVATE "-Wl,--allow-shlib-undefined")
+                endif()
+            endif()
+            add_test(NAME vkshare_gbm_demo COMMAND vkshare_gbm_demo)
+        endif()
+    endif()
 endif()

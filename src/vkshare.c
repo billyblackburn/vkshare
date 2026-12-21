@@ -7,10 +7,12 @@
 #include "vkshare.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static _Thread_local char g_last_error[512] = "";
@@ -133,6 +135,36 @@ static VkBool32 drm_modifier_plane_count(const vkshare_device_t *device,
     }
     free(modifiers);
     return found;
+}
+
+static int dup_cloexec(int fd) {
+    int out = -1;
+#ifdef F_DUPFD_CLOEXEC
+    out = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (out >= 0 || errno != EINVAL) {
+        return out;
+    }
+#endif
+    out = dup(fd);
+    if (out >= 0) {
+        (void)fcntl(out, F_SETFD, FD_CLOEXEC);
+    }
+    return out;
+}
+
+static VkResult validate_import_fd_size(int fd, VkDeviceSize required_size) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        set_error("fstat(%d) failed: %s", fd, strerror(errno));
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    if (st.st_size > 0 && (uint64_t)st.st_size < (uint64_t)required_size) {
+        set_error("import fd is too small (%lld bytes) for the requested image layout (%llu bytes); "
+                  "check width/height/format/tiling metadata",
+                  (long long)st.st_size, (unsigned long long)required_size);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    return VK_SUCCESS;
 }
 
 static VkImageAspectFlagBits format_aspect(VkFormat format) {
@@ -922,6 +954,11 @@ VkResult vkshare_import_image(const vkshare_device_t *device,
 
     VkMemoryRequirements requirements;
     get_image_memory_requirements(device, image, &requirements);
+    r = validate_import_fd_size(fd, requirements.size);
+    if (r != VK_SUCCESS) {
+        vkDestroyImage(device->device, image, NULL);
+        return r;
+    }
     uint32_t memory_type_index = 0;
     r = choose_memory_type(device, &requirements, info->memory_type_index, &memory_type_index);
     if (r != VK_SUCCESS) {
@@ -929,7 +966,7 @@ VkResult vkshare_import_image(const vkshare_device_t *device,
         return r;
     }
 
-    int dup_fd = dup(fd);
+    int dup_fd = dup_cloexec(fd);
     if (dup_fd < 0) {
         set_error("dup(%d) failed: %s", fd, strerror(errno));
         vkDestroyImage(device->device, image, NULL);
@@ -1103,7 +1140,7 @@ VkResult vkshare_import_semaphore(const vkshare_device_t *device,
         set_error("vkCreateSemaphore (import target) failed (%s)", vk_result_name(r));
         return r;
     }
-    int dup_fd = dup(fd);
+    int dup_fd = dup_cloexec(fd);
     if (dup_fd < 0) {
         set_error("dup(%d) failed: %s", fd, strerror(errno));
         vkDestroySemaphore(device->device, semaphore, NULL);
