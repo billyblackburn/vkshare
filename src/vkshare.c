@@ -71,7 +71,6 @@ static const char *vk_result_name(VkResult result) {
         case VK_ERROR_INVALID_EXTERNAL_HANDLE: return "VK_ERROR_INVALID_EXTERNAL_HANDLE";
         case VK_ERROR_FRAGMENTATION: return "VK_ERROR_FRAGMENTATION";
         case VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS: return "VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS";
-        case VK_ERROR_VALIDATION_FAILED: return "VK_ERROR_VALIDATION_FAILED";
         default: return "VK_ERROR_<unknown>";
     }
 }
