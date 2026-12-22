@@ -2,7 +2,8 @@
  * vkshare — standard Vulkan external memory + external semaphore interop.
  *
  * This library attaches to an app-owned Vulkan device and creates or imports
- * shareable 2D images and external semaphores using existing Vulkan extensions:
+ * shareable 2D images, shareable buffers, and external semaphores using existing
+ * Vulkan extensions:
  *   - VK_KHR_external_memory_fd
  *   - VK_EXT_external_memory_dma_buf
  *   - VK_EXT_image_drm_format_modifier (DRM format modifier tiling)
@@ -112,6 +113,39 @@ typedef struct vkshare_image {
     uint32_t memory_type_index;
 } vkshare_image_t;
 
+/*
+ * Parameters for a shareable buffer (exclusive sharing).
+ *
+ * memory_type_index may be VKSHARE_INVALID_MEMORY_TYPE to auto-select a compatible
+ * memory type (preferring VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT).
+ */
+typedef struct vkshare_buffer_info {
+    VkDeviceSize size;
+    VkBufferUsageFlags usage;
+    vkshare_handle_type_t handle_type;
+    uint32_t memory_type_index;
+    VkBufferCreateFlags flags;
+} vkshare_buffer_info_t;
+
+/*
+ * Resulting buffer. The VkBuffer and VkDeviceMemory are owned by this record and
+ * released with vkshare_buffer_destroy().
+ *
+ * size is the requested logical buffer size; allocation_size is the backing
+ * VkDeviceMemory allocation size reported by Vulkan memory requirements.
+ * dedicated_allocation indicates whether VkMemoryDedicatedAllocateInfo was used
+ * (useful for external consumers such as CUDA/ROCm).
+ */
+typedef struct vkshare_buffer {
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    VkDeviceSize size;
+    VkDeviceSize allocation_size;
+    VkBufferUsageFlags usage;
+    uint32_t memory_type_index;
+    VkBool32 dedicated_allocation;
+} vkshare_buffer_t;
+
 typedef struct vkshare_semaphore_info {
     vkshare_handle_type_t handle_type; /* must be VKSHARE_HANDLE_OPAQUE_FD */
     VkBool32 timeline;                 /* VK_FALSE = binary semaphore */
@@ -189,6 +223,41 @@ VKSHARE_API VkResult vkshare_import_image(const vkshare_device_t *device,
                                           vkshare_image_t *out_image);
 
 VKSHARE_API void vkshare_image_destroy(const vkshare_device_t *device, vkshare_image_t *image);
+
+/*
+ * Query external memory feature bits for a buffer configuration.
+ * Returns VK_SUCCESS with *out_features == 0 if Vulkan reports the combination
+ * as unsupported; returns an error for invalid arguments or unsupported flags.
+ */
+VKSHARE_API VkResult vkshare_query_buffer_support(const vkshare_device_t *device,
+                                                  const vkshare_buffer_info_t *info,
+                                                  VkExternalMemoryFeatureFlags *out_features);
+
+/*
+ * Create an exportable shareable buffer and export a Linux file descriptor.
+ * On success the caller owns *out_fd (with FD_CLOEXEC set) and must close() it
+ * when no longer needed.
+ * out_buffer must be released with vkshare_buffer_destroy().
+ */
+VKSHARE_API VkResult vkshare_export_buffer(const vkshare_device_t *device,
+                                           const vkshare_buffer_info_t *info,
+                                           vkshare_buffer_t *out_buffer,
+                                           int *out_fd);
+
+/*
+ * Import a Linux file descriptor into a shareable buffer on this device.
+ * The fd is duplicated internally with FD_CLOEXEC; the caller retains ownership
+ * of fd and may close it after this call returns. When fstat reports a positive
+ * fd size smaller than the imported buffer's memory requirements, the import is
+ * rejected with VK_ERROR_INVALID_EXTERNAL_HANDLE and a descriptive error.
+ * out_buffer must be released with vkshare_buffer_destroy().
+ */
+VKSHARE_API VkResult vkshare_import_buffer(const vkshare_device_t *device,
+                                           const vkshare_buffer_info_t *info,
+                                           int fd,
+                                           vkshare_buffer_t *out_buffer);
+
+VKSHARE_API void vkshare_buffer_destroy(const vkshare_device_t *device, vkshare_buffer_t *buffer);
 
 /*
  * Create an exportable external semaphore (binary or timeline) and export an

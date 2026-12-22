@@ -2,7 +2,7 @@
 
 **Standard Vulkan external-memory + external-semaphore interop for Linux apps — no new standard, no new device.**
 
-`vkshare` is a small C11 library for sharing 2D images and semaphores between Vulkan
+`vkshare` is a small C11 library for sharing 2D images, buffers, and semaphores between Vulkan
 devices or processes. It attaches to the application's existing `VkInstance` /
 `VkPhysicalDevice` / `VkDevice` and uses existing Khronos extensions:
 
@@ -21,7 +21,15 @@ transitions, synchronization protocol, UI, and lifetime. `vkshare` never creates
 
 - **Attach to an app device** — `vkshare_device_create(instance, physical_device, device, &ctx)`
 - **Capability queries** — `vkshare_device_caps`, `vkshare_query_image_support`,
-  `vkshare_find_drm_modifier`
+  `vkshare_query_buffer_support`, `vkshare_find_drm_modifier`
+- **Shareable buffers** —
+  - `vkshare_export_buffer`: create an exportable `VkBuffer` and return its `VkBuffer`,
+    `VkDeviceMemory`, `size`, `allocation_size`, `dedicated_allocation`, and fd
+  - `vkshare_import_buffer`: import an fd into an app device (duplicates the fd with
+    `FD_CLOEXEC`, validates fd size when `fstat` reports a positive size, and uses
+    `vkGetMemoryFdPropertiesKHR` for `DMA_BUF` only — never `OPAQUE_FD`)
+  - Handles `VKSHARE_HANDLE_DMA_BUF` and `VKSHARE_HANDLE_OPAQUE_FD`
+  - Destroy with `vkshare_buffer_destroy`
 - **Shareable 2D images** —
   - `vkshare_export_image`: create an exportable image and return its `VkImage`,
     `VkDeviceMemory`, layout metadata (`row_pitch`, `offset`, `size`), and fd
@@ -76,23 +84,23 @@ host lacks a capability; set `VKSHARE_REQUIRE_INTEROP=1` to make missing interop
 1. **Single-process roundtrip** (`vkshare_test`): two logical `VkDevice`s on one physical
    device; exports/imports DMA-BUF DRM-modifier images, copies a pattern, verifies exact
    contents, checks `FD_CLOEXEC` on exported fds and rejects multi-plane modifiers.
-2. **Real cross-process IPC** (`vkshare_test --ipc`): forks and `exec`s a separate consumer
-   process; passes the image fd (and external semaphore fd when supported) over a
-   `SOCK_SEQPACKET` Unix socket with `SCM_RIGHTS` (received with `MSG_CMSG_CLOEXEC`); both
-   processes close their received/exported fds right after import/send; the consumer
-   verifies the pattern. Exercises metadata/stride transfer and catches hidden
+2. **Real cross-process IPC** (`vkshare_test --ipc` and `vkshare_test --ipc-buffer`): forks and
+   `exec`s a separate consumer process; passes the image/buffer fd (and external semaphore fd
+   when supported) over a `SOCK_SEQPACKET` Unix socket with `SCM_RIGHTS` (received with
+   `MSG_CMSG_CLOEXEC`); both processes close their received/exported fds right after import/send;
+   the consumer verifies the pattern. Exercises metadata/stride transfer and catches hidden
    same-process assumptions.
 3. **Semaphore ping-pong + Synchronization Validation**: four GPU passes alternating
-   producer/consumer without `vkDeviceWaitIdle`, verifying every intermediate readback.
-   Binary semaphore roundtrips run in `vkshare_test`; timeline semaphores run in a
-   separate `vkshare_test --timeline` process (avoiding fd-number-reuse false positives in
-   older validation layers when binary and timeline fds share numbers). Run with
+   producer/consumer without `vkDeviceWaitIdle` for both images and buffers, verifying every
+   intermediate readback. Binary semaphore roundtrips run in `vkshare_test`; timeline semaphores
+   run in a separate `vkshare_test --timeline` process (avoiding fd-number-reuse false positives
+   in older validation layers when binary and timeline fds share numbers). Run with
    `VKSHARE_VALIDATION=1` to enable Khronos Synchronization Validation plus a debug
    messenger that fails the test on any validation error.
-4. **FD leak & error stress** (`vkshare_test`): 1,000 export/import/destroy cycles with an
-   open-fd count assertion before/after, plus closed image/semaphore fd, mismatched size,
-   and mismatched format rejection (all required to fail with a non-empty
-   `vkshare_last_error()`).
+4. **FD leak & error stress** (`vkshare_test`): 1,000 export/import/destroy cycles each for
+   images and buffers with an open-fd count assertion before/after, plus closed image/buffer/semaphore
+   fd, mismatched image size/format, oversized buffer import, and invalid-argument rejection (all
+   required to fail with a non-empty `vkshare_last_error()`).
 5. **Real GBM consumer** (`vkshare_gbm_demo`): when built with `libgbm` and a DRM render
    node is present, allocates a headless GBM BO, imports its DMA-BUF fd through vkshare
    into Vulkan, writes/reads a pattern, and verifies exact contents and stride metadata.
@@ -225,6 +233,37 @@ vkshare_image_destroy(share, &exported);
 vkshare_device_destroy(share);
 ```
 
+### Shareable buffers
+
+```c
+vkshare_buffer_info_t buf_info = {
+    .size = 65536,
+    .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+             VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+             VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    .handle_type = VKSHARE_HANDLE_OPAQUE_FD, /* or VKSHARE_HANDLE_DMA_BUF */
+    .memory_type_index = VKSHARE_INVALID_MEMORY_TYPE,
+};
+
+vkshare_buffer_t exported_buf;
+int buf_fd = -1;
+if (vkshare_export_buffer(share, &buf_info, &exported_buf, &buf_fd) != VK_SUCCESS) {
+    fprintf(stderr, "buffer export failed: %s\n", vkshare_last_error());
+    return 1;
+}
+
+vkshare_buffer_t imported_buf;
+if (vkshare_import_buffer(peer_share, &buf_info, buf_fd, &imported_buf) != VK_SUCCESS) {
+    close(buf_fd);
+    fprintf(stderr, "buffer import failed: %s\n", vkshare_last_error());
+    return 1;
+}
+close(buf_fd); /* vkshare keeps its own FD_CLOEXEC duplicate. */
+
+vkshare_buffer_destroy(peer_share, &imported_buf);
+vkshare_buffer_destroy(share, &exported_buf);
+```
+
 ### External semaphore handshake
 
 ```c
@@ -287,8 +326,7 @@ value `1` on device A and waits for value `1` on device B.
   host-buffer plugin lives with its app, not here)
 - make a non-Vulkan app Vulkan-capable; it is for apps that already have a Vulkan device
   or add one
-- provide a buffer export/import API yet (capability flags for buffers are reported for
-  planning) or `SYNC_FD` / DRM syncobj semaphores yet
+- provide `SYNC_FD` / DRM syncobj semaphores yet
 
 ## License
 

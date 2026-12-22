@@ -24,6 +24,7 @@ struct vkshare_device {
     VkPhysicalDeviceMemoryProperties memory_properties;
 
     PFN_vkGetMemoryFdKHR get_memory_fd;
+    PFN_vkGetMemoryFdPropertiesKHR get_memory_fd_properties;
     PFN_vkGetSemaphoreFdKHR get_semaphore_fd;
     PFN_vkImportSemaphoreFdKHR import_semaphore_fd;
     PFN_vkGetImageDrmFormatModifierPropertiesEXT get_image_drm_format_modifier_properties;
@@ -167,7 +168,7 @@ static int dup_cloexec(int fd) {
     return out;
 }
 
-static VkResult validate_import_fd_size(int fd, VkDeviceSize required_size) {
+static VkResult validate_import_fd_size(int fd, VkDeviceSize required_size, const char *what) {
     struct stat st;
     if (fstat(fd, &st) != 0) {
         set_error("fstat(%d) failed: %s", fd, strerror(errno));
@@ -185,9 +186,9 @@ static VkResult validate_import_fd_size(int fd, VkDeviceSize required_size) {
         }
     }
     if (st.st_size > 0 && (uint64_t)st.st_size < (uint64_t)required_size) {
-        set_error("import fd is too small (%lld bytes) for the requested image layout (%llu bytes); "
-                  "check width/height/format/tiling metadata",
-                  (long long)st.st_size, (unsigned long long)required_size);
+        set_error("import fd is too small (%lld bytes) for the requested %s (%llu bytes); "
+                  "check metadata",
+                  (long long)st.st_size, what, (unsigned long long)required_size);
         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     }
     return VK_SUCCESS;
@@ -209,8 +210,8 @@ static VkImageAspectFlagBits format_aspect(VkFormat format) {
     }
 }
 
-static VkResult map_image_handle_type(vkshare_handle_type_t handle_type,
-                                      VkExternalMemoryHandleTypeFlagBits *out_bit) {
+static VkResult map_memory_handle_type(vkshare_handle_type_t handle_type,
+                                        VkExternalMemoryHandleTypeFlagBits *out_bit) {
     switch (handle_type) {
         case VKSHARE_HANDLE_DMA_BUF:
             *out_bit = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
@@ -262,7 +263,7 @@ static VkResult validate_image_info_common(const vkshare_device_t *device,
         set_error("drm_modifier must be 0 unless tiling is VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    VkResult r = map_image_handle_type(info->handle_type, &handle_bit);
+    VkResult r = map_memory_handle_type(info->handle_type, &handle_bit);
     if (r != VK_SUCCESS) {
         return r;
     }
@@ -275,11 +276,124 @@ static VkResult validate_image_info_common(const vkshare_device_t *device,
     return VK_SUCCESS;
 }
 
+static VkResult validate_buffer_info_common(const vkshare_device_t *device,
+                                            const vkshare_buffer_info_t *info) {
+    VkExternalMemoryHandleTypeFlagBits handle_bit;
+    if (!device || !info) {
+        set_error("device and info must not be NULL");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (info->size == 0) {
+        set_error("buffer size must be non-zero");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (info->usage == 0) {
+        set_error("buffer usage must include at least one VkBufferUsageFlagBits");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const VkBufferCreateFlags sparse_flags =
+        VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+        VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
+        VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
+    if ((info->flags & sparse_flags) != 0) {
+        set_error("sparse buffer flags (0x%x) are not supported by vkshare", info->flags);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkResult r = map_memory_handle_type(info->handle_type, &handle_bit);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    if (info->memory_type_index != VKSHARE_INVALID_MEMORY_TYPE &&
+        info->memory_type_index >= device->memory_properties.memoryTypeCount) {
+        set_error("memory_type_index %u is out of range (device has %u memory types)",
+                  info->memory_type_index, device->memory_properties.memoryTypeCount);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    return VK_SUCCESS;
+}
+
+static VkResult query_buffer_support_impl(const vkshare_device_t *device,
+                                          const vkshare_buffer_info_t *info,
+                                          VkExternalMemoryFeatureFlags *out_features) {
+    VkExternalMemoryHandleTypeFlagBits handle_bit;
+    VkResult r = map_memory_handle_type(info->handle_type, &handle_bit);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    *out_features = 0;
+    if (info->handle_type == VKSHARE_HANDLE_DMA_BUF && !device->has_dma_buf_ext) {
+        return VK_SUCCESS;
+    }
+    VkPhysicalDeviceExternalBufferInfo ext_info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+        .flags = info->flags,
+        .usage = info->usage,
+        .handleType = handle_bit,
+    };
+    VkExternalBufferProperties ext_props = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES,
+    };
+    vkGetPhysicalDeviceExternalBufferProperties(device->physical_device, &ext_info, &ext_props);
+    *out_features = ext_props.externalMemoryProperties.externalMemoryFeatures;
+    return VK_SUCCESS;
+}
+
+static VkResult create_external_buffer(const vkshare_device_t *device,
+                                       const vkshare_buffer_info_t *info,
+                                       VkExternalMemoryHandleTypeFlagBits handle_bit,
+                                       VkBuffer *out_buffer) {
+    VkExternalMemoryBufferCreateInfo ext_info = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+        .handleTypes = handle_bit,
+    };
+    VkBufferCreateInfo buffer_info = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .pNext = &ext_info,
+        .flags = info->flags,
+        .size = info->size,
+        .usage = info->usage,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkResult r = vkCreateBuffer(device->device, &buffer_info, NULL, &buffer);
+    if (r != VK_SUCCESS) {
+        set_error("vkCreateBuffer failed (%s)", vk_result_name(r));
+        return r;
+    }
+    *out_buffer = buffer;
+    return VK_SUCCESS;
+}
+
+static void get_buffer_memory_requirements(const vkshare_device_t *device,
+                                           VkBuffer buffer,
+                                           VkMemoryRequirements *out_requirements,
+                                           VkMemoryDedicatedRequirements *out_dedicated) {
+    VkBufferMemoryRequirementsInfo2 requirements_info = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
+        .buffer = buffer,
+    };
+    memset(out_dedicated, 0, sizeof(*out_dedicated));
+    out_dedicated->sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+    VkMemoryRequirements2 requirements = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+        .pNext = out_dedicated,
+    };
+    vkGetBufferMemoryRequirements2(device->device, &requirements_info, &requirements);
+    *out_requirements = requirements.memoryRequirements;
+}
+
+static VkBool32 should_use_dedicated_buffer_allocation(VkExternalMemoryFeatureFlags features,
+                                                       const VkMemoryDedicatedRequirements *dedicated) {
+    return (VkBool32)(((features & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0) ||
+                      (dedicated->requiresDedicatedAllocation != VK_FALSE) ||
+                      (dedicated->prefersDedicatedAllocation != VK_FALSE));
+}
+
 static VkResult query_image_support_impl(const vkshare_device_t *device,
                                          const vkshare_image_info_t *info,
                                          VkExternalMemoryFeatureFlags *out_features) {
     VkExternalMemoryHandleTypeFlagBits handle_bit;
-    VkResult r = map_image_handle_type(info->handle_type, &handle_bit);
+    VkResult r = map_memory_handle_type(info->handle_type, &handle_bit);
     if (r != VK_SUCCESS) {
         return r;
     }
@@ -351,16 +465,17 @@ static VkResult query_image_support_impl(const vkshare_device_t *device,
 static VkResult choose_memory_type(const vkshare_device_t *device,
                                    const VkMemoryRequirements *requirements,
                                    uint32_t requested,
+                                   const char *what,
                                    uint32_t *out_index) {
     if (requirements->memoryTypeBits == 0) {
-        set_error("image memory requirements returned an empty memoryTypeBits mask");
+        set_error("%s memory requirements returned an empty memoryTypeBits mask", what);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (requested != VKSHARE_INVALID_MEMORY_TYPE) {
         if (requested >= device->memory_properties.memoryTypeCount ||
             (requirements->memoryTypeBits & (1u << requested)) == 0) {
-            set_error("memory_type_index %u is not allowed by this image's memory requirements (bits=0x%x)",
-                      requested, requirements->memoryTypeBits);
+            set_error("memory_type_index %u is not allowed by this %s's memory requirements (bits=0x%x)",
+                      requested, what, requirements->memoryTypeBits);
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         *out_index = requested;
@@ -545,6 +660,8 @@ VkResult vkshare_device_create(VkInstance instance,
     vkGetPhysicalDeviceMemoryProperties(physical_device, &ctx->memory_properties);
 
     ctx->get_memory_fd = (PFN_vkGetMemoryFdKHR)(void (*)(void))vkGetDeviceProcAddr(device, "vkGetMemoryFdKHR");
+    ctx->get_memory_fd_properties =
+        (PFN_vkGetMemoryFdPropertiesKHR)(void (*)(void))vkGetDeviceProcAddr(device, "vkGetMemoryFdPropertiesKHR");
     ctx->get_semaphore_fd =
         (PFN_vkGetSemaphoreFdKHR)(void (*)(void))vkGetDeviceProcAddr(device, "vkGetSemaphoreFdKHR");
     ctx->import_semaphore_fd =
@@ -675,7 +792,7 @@ VkResult vkshare_find_drm_modifier(const vkshare_device_t *device,
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     VkExternalMemoryHandleTypeFlagBits handle_bit;
-    VkResult r = map_image_handle_type(handle_type, &handle_bit);
+    VkResult r = map_memory_handle_type(handle_type, &handle_bit);
     if (r != VK_SUCCESS) {
         return r;
     }
@@ -838,7 +955,7 @@ VkResult vkshare_export_image(const vkshare_device_t *device,
     }
 
     VkExternalMemoryHandleTypeFlagBits handle_bit;
-    r = map_image_handle_type(info.handle_type, &handle_bit);
+    r = map_memory_handle_type(info.handle_type, &handle_bit);
     if (r != VK_SUCCESS) {
         return r;
     }
@@ -852,7 +969,7 @@ VkResult vkshare_export_image(const vkshare_device_t *device,
     VkMemoryRequirements requirements;
     get_image_memory_requirements(device, image, &requirements);
     uint32_t memory_type_index = 0;
-    r = choose_memory_type(device, &requirements, info.memory_type_index, &memory_type_index);
+    r = choose_memory_type(device, &requirements, info.memory_type_index, "image", &memory_type_index);
     if (r != VK_SUCCESS) {
         vkDestroyImage(device->device, image, NULL);
         return r;
@@ -976,7 +1093,7 @@ VkResult vkshare_import_image(const vkshare_device_t *device,
     }
 
     VkExternalMemoryHandleTypeFlagBits handle_bit;
-    r = map_image_handle_type(info->handle_type, &handle_bit);
+    r = map_memory_handle_type(info->handle_type, &handle_bit);
     if (r != VK_SUCCESS) {
         return r;
     }
@@ -989,13 +1106,13 @@ VkResult vkshare_import_image(const vkshare_device_t *device,
 
     VkMemoryRequirements requirements;
     get_image_memory_requirements(device, image, &requirements);
-    r = validate_import_fd_size(fd, requirements.size);
+    r = validate_import_fd_size(fd, requirements.size, "image layout");
     if (r != VK_SUCCESS) {
         vkDestroyImage(device->device, image, NULL);
         return r;
     }
     uint32_t memory_type_index = 0;
-    r = choose_memory_type(device, &requirements, info->memory_type_index, &memory_type_index);
+    r = choose_memory_type(device, &requirements, info->memory_type_index, "image", &memory_type_index);
     if (r != VK_SUCCESS) {
         vkDestroyImage(device->device, image, NULL);
         return r;
@@ -1055,6 +1172,288 @@ void vkshare_image_destroy(const vkshare_device_t *device, vkshare_image_t *imag
         vkFreeMemory(device->device, image->memory, NULL);
     }
     memset(image, 0, sizeof(*image));
+}
+
+VkResult vkshare_query_buffer_support(const vkshare_device_t *device,
+                                      const vkshare_buffer_info_t *info,
+                                      VkExternalMemoryFeatureFlags *out_features) {
+    clear_error();
+    if (!out_features) {
+        set_error("out_features must not be NULL");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkResult r = validate_buffer_info_common(device, info);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    return query_buffer_support_impl(device, info, out_features);
+}
+
+VkResult vkshare_export_buffer(const vkshare_device_t *device,
+                               const vkshare_buffer_info_t *info,
+                               vkshare_buffer_t *out_buffer,
+                               int *out_fd) {
+    clear_error();
+    if (!out_buffer || !out_fd) {
+        set_error("out_buffer and out_fd must not be NULL");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    memset(out_buffer, 0, sizeof(*out_buffer));
+    *out_fd = -1;
+    VkResult r = validate_buffer_info_common(device, info);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    if (!device->has_external_memory_fd_ext || !device->get_memory_fd) {
+        set_error("externally shareable buffers require VK_KHR_external_memory_fd enabled on the device");
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    if (info->handle_type == VKSHARE_HANDLE_DMA_BUF && !device->has_dma_buf_ext) {
+        set_error("DMA-BUF buffers require VK_EXT_external_memory_dma_buf enabled on the device");
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+
+    VkExternalMemoryFeatureFlags features = 0;
+    r = query_buffer_support_impl(device, info, &features);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    if ((features & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) == 0) {
+        set_error("buffer configuration is not exportable (size=%llu usage=0x%x handle_type=%d features=0x%x)",
+                  (unsigned long long)info->size, info->usage, (int)info->handle_type, features);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+
+    VkExternalMemoryHandleTypeFlagBits handle_bit;
+    r = map_memory_handle_type(info->handle_type, &handle_bit);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    VkBuffer buffer = VK_NULL_HANDLE;
+    r = create_external_buffer(device, info, handle_bit, &buffer);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+
+    VkMemoryRequirements requirements;
+    VkMemoryDedicatedRequirements dedicated_requirements;
+    get_buffer_memory_requirements(device, buffer, &requirements, &dedicated_requirements);
+    uint32_t memory_type_index = 0;
+    r = choose_memory_type(device, &requirements, info->memory_type_index, "buffer", &memory_type_index);
+    if (r != VK_SUCCESS) {
+        vkDestroyBuffer(device->device, buffer, NULL);
+        return r;
+    }
+
+    VkBool32 use_dedicated = should_use_dedicated_buffer_allocation(features, &dedicated_requirements);
+    VkMemoryDedicatedAllocateInfo dedicated = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .buffer = buffer,
+    };
+    VkExportMemoryAllocateInfo export_info = {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+        .pNext = use_dedicated ? &dedicated : NULL,
+        .handleTypes = handle_bit,
+    };
+    VkMemoryAllocateInfo allocate_info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &export_info,
+        .allocationSize = requirements.size,
+        .memoryTypeIndex = memory_type_index,
+    };
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    r = vkAllocateMemory(device->device, &allocate_info, NULL, &memory);
+    if (r != VK_SUCCESS) {
+        set_error("vkAllocateMemory (exportable buffer) failed (%s)", vk_result_name(r));
+        vkDestroyBuffer(device->device, buffer, NULL);
+        return r;
+    }
+    r = vkBindBufferMemory(device->device, buffer, memory, 0);
+    if (r != VK_SUCCESS) {
+        set_error("vkBindBufferMemory failed (%s)", vk_result_name(r));
+        vkFreeMemory(device->device, memory, NULL);
+        vkDestroyBuffer(device->device, buffer, NULL);
+        return r;
+    }
+
+    VkMemoryGetFdInfoKHR get_fd_info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+        .memory = memory,
+        .handleType = handle_bit,
+    };
+    int fd = -1;
+    r = device->get_memory_fd(device->device, &get_fd_info, &fd);
+    if (r != VK_SUCCESS) {
+        set_error("vkGetMemoryFdKHR failed (%s)", vk_result_name(r));
+        vkFreeMemory(device->device, memory, NULL);
+        vkDestroyBuffer(device->device, buffer, NULL);
+        return r;
+    }
+    r = ensure_fd_cloexec(fd, "buffer");
+    if (r != VK_SUCCESS) {
+        if (fd >= 0) {
+            close(fd);
+        }
+        vkFreeMemory(device->device, memory, NULL);
+        vkDestroyBuffer(device->device, buffer, NULL);
+        return r;
+    }
+
+    out_buffer->buffer = buffer;
+    out_buffer->memory = memory;
+    out_buffer->size = info->size;
+    out_buffer->allocation_size = requirements.size;
+    out_buffer->usage = info->usage;
+    out_buffer->memory_type_index = memory_type_index;
+    out_buffer->dedicated_allocation = use_dedicated;
+    *out_fd = fd;
+    return VK_SUCCESS;
+}
+
+VkResult vkshare_import_buffer(const vkshare_device_t *device,
+                               const vkshare_buffer_info_t *info,
+                               int fd,
+                               vkshare_buffer_t *out_buffer) {
+    clear_error();
+    if (!out_buffer) {
+        set_error("out_buffer must not be NULL");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    memset(out_buffer, 0, sizeof(*out_buffer));
+    if (fd < 0) {
+        set_error("fd must be a valid non-negative file descriptor (got %d)", fd);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    VkResult r = validate_buffer_info_common(device, info);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    if (!device->has_external_memory_fd_ext) {
+        set_error("importing external memory requires VK_KHR_external_memory_fd enabled on the device");
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    if (info->handle_type == VKSHARE_HANDLE_DMA_BUF && !device->has_dma_buf_ext) {
+        set_error("DMA-BUF buffers require VK_EXT_external_memory_dma_buf enabled on the device");
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+
+    VkExternalMemoryFeatureFlags features = 0;
+    r = query_buffer_support_impl(device, info, &features);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    if ((features & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) == 0) {
+        set_error("buffer configuration is not importable (size=%llu usage=0x%x handle_type=%d features=0x%x)",
+                  (unsigned long long)info->size, info->usage, (int)info->handle_type, features);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+
+    VkExternalMemoryHandleTypeFlagBits handle_bit;
+    r = map_memory_handle_type(info->handle_type, &handle_bit);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    VkBuffer buffer = VK_NULL_HANDLE;
+    r = create_external_buffer(device, info, handle_bit, &buffer);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+
+    VkMemoryRequirements requirements;
+    VkMemoryDedicatedRequirements dedicated_requirements;
+    get_buffer_memory_requirements(device, buffer, &requirements, &dedicated_requirements);
+    r = validate_import_fd_size(fd, requirements.size, "buffer size");
+    if (r != VK_SUCCESS) {
+        vkDestroyBuffer(device->device, buffer, NULL);
+        return r;
+    }
+
+    /*
+     * Only query fd memory-type properties for DMA_BUF handles; Vulkan forbids
+     * calling vkGetMemoryFdPropertiesKHR with OPAQUE_FD
+     * (VUID-vkGetMemoryFdPropertiesKHR-handleType-00674).
+     */
+    if (info->handle_type == VKSHARE_HANDLE_DMA_BUF && device->get_memory_fd_properties != NULL) {
+        VkMemoryFdPropertiesKHR fd_props = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+        };
+        r = device->get_memory_fd_properties(device->device, handle_bit, fd, &fd_props);
+        if (r != VK_SUCCESS) {
+            set_error("vkGetMemoryFdPropertiesKHR failed (%s)", vk_result_name(r));
+            vkDestroyBuffer(device->device, buffer, NULL);
+            return r;
+        }
+        requirements.memoryTypeBits &= fd_props.memoryTypeBits;
+    }
+
+    uint32_t memory_type_index = 0;
+    r = choose_memory_type(device, &requirements, info->memory_type_index, "buffer", &memory_type_index);
+    if (r != VK_SUCCESS) {
+        vkDestroyBuffer(device->device, buffer, NULL);
+        return r;
+    }
+
+    int dup_fd = dup_cloexec(fd);
+    if (dup_fd < 0) {
+        set_error("dup(%d) failed: %s", fd, strerror(errno));
+        vkDestroyBuffer(device->device, buffer, NULL);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+
+    VkBool32 use_dedicated = should_use_dedicated_buffer_allocation(features, &dedicated_requirements);
+    VkMemoryDedicatedAllocateInfo dedicated = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .buffer = buffer,
+    };
+    VkImportMemoryFdInfoKHR import_info = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+        .pNext = use_dedicated ? &dedicated : NULL,
+        .handleType = handle_bit,
+        .fd = dup_fd,
+    };
+    VkMemoryAllocateInfo allocate_info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &import_info,
+        .allocationSize = requirements.size,
+        .memoryTypeIndex = memory_type_index,
+    };
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    r = vkAllocateMemory(device->device, &allocate_info, NULL, &memory);
+    if (r != VK_SUCCESS) {
+        set_error("vkAllocateMemory (imported buffer) failed (%s)", vk_result_name(r));
+        close(dup_fd);
+        vkDestroyBuffer(device->device, buffer, NULL);
+        return r;
+    }
+    r = vkBindBufferMemory(device->device, buffer, memory, 0);
+    if (r != VK_SUCCESS) {
+        set_error("vkBindBufferMemory failed (%s)", vk_result_name(r));
+        vkFreeMemory(device->device, memory, NULL);
+        vkDestroyBuffer(device->device, buffer, NULL);
+        return r;
+    }
+
+    out_buffer->buffer = buffer;
+    out_buffer->memory = memory;
+    out_buffer->size = info->size;
+    out_buffer->allocation_size = requirements.size;
+    out_buffer->usage = info->usage;
+    out_buffer->memory_type_index = memory_type_index;
+    out_buffer->dedicated_allocation = use_dedicated;
+    return VK_SUCCESS;
+}
+
+void vkshare_buffer_destroy(const vkshare_device_t *device, vkshare_buffer_t *buffer) {
+    if (!device || !buffer) {
+        return;
+    }
+    if (buffer->buffer != VK_NULL_HANDLE) {
+        vkDestroyBuffer(device->device, buffer->buffer, NULL);
+    }
+    if (buffer->memory != VK_NULL_HANDLE) {
+        vkFreeMemory(device->device, buffer->memory, NULL);
+    }
+    memset(buffer, 0, sizeof(*buffer));
 }
 
 static VkResult validate_semaphore_info(const vkshare_device_t *device,
