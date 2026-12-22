@@ -135,4 +135,28 @@ if(VKSHARE_BUILD_TESTS)
             endif()
         endif()
     endif()
+
+    option(VKSHARE_BUILD_CUDA_DEMO "Build the optional CUDA Driver API zero-copy interop demo" ON)
+    if(VKSHARE_BUILD_CUDA_DEMO)
+        find_path(VKSHARE_CUDA_INCLUDE_DIR
+            NAMES cuda.h
+            HINTS /usr/local/cuda/include /usr/include
+        )
+        find_library(VKSHARE_CUDA_DRIVER_LIBRARY
+            NAMES cuda libcuda.so.1
+            HINTS /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib /usr/local/cuda/lib64/stubs
+        )
+        if(VKSHARE_CUDA_INCLUDE_DIR AND VKSHARE_CUDA_DRIVER_LIBRARY)
+            add_executable(vkshare_cuda_demo examples/vkshare_cuda_demo.c)
+            target_include_directories(vkshare_cuda_demo PRIVATE ${VKSHARE_CUDA_INCLUDE_DIR})
+            target_link_libraries(vkshare_cuda_demo PRIVATE vkshare Vulkan::Vulkan ${VKSHARE_CUDA_DRIVER_LIBRARY})
+            if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+                target_compile_options(vkshare_cuda_demo PRIVATE -Wall -Wextra)
+                if(UNIX AND NOT APPLE)
+                    target_link_options(vkshare_cuda_demo PRIVATE "-Wl,--allow-shlib-undefined")
+                endif()
+            endif()
+            add_test(NAME vkshare_cuda_demo COMMAND vkshare_cuda_demo)
+        endif()
+    endif()
 endif()

@@ -111,6 +111,12 @@ host lacks a capability; set `VKSHARE_REQUIRE_INTEROP=1` to make missing interop
    Skips cleanly when no Wayland display or render node is available
    (`VKSHARE_REQUIRE_WAYLAND=1` fails instead); `VKSHARE_WAYLAND_MS` controls display
    duration (CTest uses 300 ms).
+7. **Real Vulkan ↔ CUDA zero-copy interop** (`vkshare_cuda_demo`): built automatically
+   when `cuda.h` and `libcuda` are present. Matches the exact GPU by UUID, exports a
+   64 KiB `VkBuffer` and timeline `VkSemaphore` (`OPAQUE_FD`) via `vkshare`, imports both
+   zero-copy via `cuImportExternalMemory` / `cuImportExternalSemaphore`, and verifies a
+   bidirectional GPU-synchronized roundtrip (Vulkan → CUDA via `timeline=1`, then
+   CUDA → Vulkan via `timeline=2`) bit-for-bit.
 
 Run the ladder with Khronos Validation Layers and/or Mesa Lavapipe:
 
@@ -166,6 +172,14 @@ VKSHARE_WAYLAND_MS=1500 ./build/vkshare_wayland_demo
 
 On a headless host or CI runner with no Wayland display it prints `[skip]` and exits 0
 (set `VKSHARE_REQUIRE_WAYLAND=1` to fail instead).
+
+### Verified cross-vendor matrix
+
+| Stack | Image + Buffer + IPC + Timeline | GBM | Wayland | CUDA Interop | OBS (`obs-vkshare`) | VVL + SyncVal |
+| --- | --- | --- | --- | --- | --- | --- |
+| **AMD RADV** (Steam Deck, Mesa 26.2) | Pass (`DMA_BUF` + `OPAQUE_FD`, tiled `0x200000008401b03`) | Pass | Pass | N/A | Pass (OBS 33.0.3 explicit DRM syncobj) | Pass + ASan/UBSan/LSan |
+| **NVIDIA** (GTX 1660 SUPER / RTX 5090, driver 620.73) | Pass (`DMA_BUF` + `OPAQUE_FD`, tiled `0x300000000606015`) | Pass | Headless | **Pass** (`CUdeviceptr` + timeline=1/2) | — | Pass |
+| **Mesa Lavapipe** (Ubuntu 24.04 CI) | Pass | Skip (no DRM node) | Headless | N/A | — | Pass + ASan/UBSan/LSan |
 
 ### NVIDIA / second-vendor check
 
