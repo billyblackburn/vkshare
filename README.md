@@ -47,6 +47,36 @@ transitions, synchronization protocol, UI, and lifetime. `vkshare` never creates
 - **Loud errors** — functions return `VkResult`; `vkshare_last_error()` gives an actionable
   message on the calling thread.
 
+## Handle types: `OPAQUE_FD` vs. `DMA_BUF` (and `SYNC_FD`)
+
+Choosing the right Linux handle type depends on whether you are crossing APIs on the **same
+GPU/driver** or crossing **different drivers and kernel subsystems**:
+
+- **`OPAQUE_FD`** (CUDA, ROCm/HIP, `GL_EXT_memory_object_fd`, timeline & binary semaphores)
+  is **same-GPU, same-driver cross-API zero-copy** — both sides must match the exact 16-byte
+  `deviceUUID` (for example, Vulkan + CUDA on the same NVIDIA GPU, Vulkan + ROCm on the same
+  AMD GPU, or Vulkan + OpenGL on the same Mesa/NVIDIA driver).
+- **`DMA_BUF`** is what crosses **different drivers / subsystems** (Vulkan → Wayland, GBM,
+  PipeWire, Intel Level Zero, or cross-GPU PRIME where supported).
+- **`SYNC_FD` *(roadmap)*** — adding optional `VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT`
+  (`SYNC_FD`) support later will cover explicit Linux compositor, PipeWire, and Intel Level Zero
+  sync without changing the core `vkshare` design.
+
+### Cross-vendor bridge adapters
+
+`libvkshare` itself stays pure C11 Vulkan (zero vendor SDK dependencies). Optional, CMake-gated
+adapters live under [`examples/`](examples/); see [`docs/vendors.md`](docs/vendors.md) for the
+full FD-ownership, UUID-matching, and synchronization guide:
+
+| Target runtime | Example / scaffold | Handle & sync | Status |
+| --- | --- | --- | --- |
+| **Vulkan ↔ Vulkan** | [`tests/test_vkshare.c`](tests/test_vkshare.c) | `OPAQUE_FD` + `DMA_BUF`, binary/timeline `OPAQUE_FD` | Verified (RADV, NVIDIA, Lavapipe) |
+| **NVIDIA CUDA** *(+ PyTorch CUDA)* | [`examples/vkshare_cuda_demo.c`](examples/vkshare_cuda_demo.c) | `OPAQUE_FD` buffer + timeline `OPAQUE_FD` | Verified (RTX 4060 / 5090 + VVL) |
+| **OpenGL / EGL** | [`examples/vkshare_gl_demo.c`](examples/vkshare_gl_demo.c) | `OPAQUE_FD` buffer + 2 binary `OPAQUE_FD` semaphores | Verified (RADV + RTX 4060 + VVL) |
+| **GBM / Wayland** | [`examples/vkshare_gbm_demo.c`](examples/vkshare_gbm_demo.c), [`examples/vkshare_wayland_demo.c`](examples/vkshare_wayland_demo.c) | `DMA_BUF` + DRM format modifier | Verified (RADV GBM+Wayland; NVIDIA GBM) |
+| **AMD ROCm / HIP** *(+ PyTorch ROCm)* | [`examples/vkshare_hip_demo.c`](examples/vkshare_hip_demo.c) | `OPAQUE_FD` buffer + timeline `OPAQUE_FD` | Scaffold (SDK-gated; untested without ROCm) |
+| **Intel Level Zero / SYCL** | [`examples/vkshare_l0_demo.c`](examples/vkshare_l0_demo.c) | `DMA_BUF` buffer (`SYNC_FD` roadmap) | Scaffold (SDK-gated; untested without L0) |
+
 ## Requirements
 
 - Linux (uses POSIX file descriptors)
@@ -117,6 +147,17 @@ host lacks a capability; set `VKSHARE_REQUIRE_INTEROP=1` to make missing interop
    zero-copy via `cuImportExternalMemory` / `cuImportExternalSemaphore`, and verifies a
    bidirectional GPU-synchronized roundtrip (Vulkan → CUDA via `timeline=1`, then
    CUDA → Vulkan via `timeline=2`) bit-for-bit.
+8. **Real Vulkan ↔ OpenGL/EGL zero-copy interop** (`vkshare_gl_demo`): built automatically
+   when `libEGL.so.1` and `libGL.so.1` are present (minimal ABI header
+   [`examples/egl_gl_abi.h`](examples/egl_gl_abi.h), no GL/EGL dev headers needed). Uses a
+   headless `EGL_PLATFORM_SURFACELESS_MESA` OpenGL 4.5 context, matches the 16-byte
+   `GL_DEVICE_UUID_EXT`, imports a 64 KiB `OPAQUE_FD` `VkBuffer` plus two binary `OPAQUE_FD`
+   semaphores, and verifies bidirectional transfers bit-for-bit. Skips cleanly when headless
+   EGL, extensions, or a matching GPU UUID are unavailable (`VKSHARE_REQUIRE_GL=1` fails
+   instead).
+
+Optional SDK-gated scaffolds (`vkshare_hip_demo` for AMD ROCm/HIP and `vkshare_l0_demo` for
+Intel Level Zero) build automatically when their headers and loader libraries are installed.
 
 Run the ladder with Khronos Validation Layers and/or Mesa Lavapipe:
 
@@ -175,11 +216,11 @@ On a headless host or CI runner with no Wayland display it prints `[skip]` and e
 
 ### Verified cross-vendor matrix
 
-| Stack | Image + Buffer + IPC + Timeline | GBM | Wayland | CUDA Interop | OBS (`obs-vkshare`) | VVL + SyncVal |
-| --- | --- | --- | --- | --- | --- | --- |
-| **AMD RADV** (Steam Deck, Mesa 26.2) | Pass (`DMA_BUF` + `OPAQUE_FD`, tiled `0x200000008401b03`) | Pass | Pass | N/A | Pass (OBS 33.0.3 explicit DRM syncobj) | Pass + ASan/UBSan/LSan |
-| **NVIDIA** (GTX 1660 SUPER / RTX 5090, driver 620.73) | Pass (`DMA_BUF` + `OPAQUE_FD`, tiled `0x300000000606015`) | Pass | Headless | **Pass** (`CUdeviceptr` + timeline=1/2) | — | Pass |
-| **Mesa Lavapipe** (Ubuntu 24.04 CI) | Pass | Skip (no DRM node) | Headless | N/A | — | Pass + ASan/UBSan/LSan |
+| Stack | Image + Buffer + IPC + Timeline | GBM | Wayland | CUDA Interop | OpenGL/EGL Interop | OBS (`obs-vkshare`) | VVL + SyncVal |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **AMD RADV** (Steam Deck, Mesa 26.2) | Pass (`DMA_BUF` + `OPAQUE_FD`, tiled `0x200000008401b03`) | Pass | Pass | N/A | **Pass** (2 binary `OPAQUE_FD` sems) | Pass (OBS 33.0.3 explicit DRM syncobj) | Pass + ASan/UBSan/LSan |
+| **NVIDIA** (RTX 4060 `580.178.04`, RTX 5090 `620.73`) | Pass (`DMA_BUF` + `OPAQUE_FD`, tiled `0x300000000606015`) | Pass | Headless | **Pass** (`CUdeviceptr` + timeline=1/2) | **Pass** (RTX 4060, 2 binary `OPAQUE_FD` sems) | — | Pass |
+| **Mesa Lavapipe** (Ubuntu 24.04 CI) | Pass | Skip (no DRM node) | Headless | N/A | Skip (UUID mismatch) | — | Pass + ASan/UBSan/LSan |
 
 ### NVIDIA / second-vendor check
 

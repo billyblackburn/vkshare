@@ -159,4 +159,77 @@ if(VKSHARE_BUILD_TESTS)
             add_test(NAME vkshare_cuda_demo COMMAND vkshare_cuda_demo)
         endif()
     endif()
+
+    option(VKSHARE_BUILD_GL_DEMO "Build the optional OpenGL/EGL OPAQUE_FD interop demo" ON)
+    if(VKSHARE_BUILD_GL_DEMO)
+        find_library(VKSHARE_EGL_LIBRARY
+            NAMES EGL libEGL.so.1
+            HINTS ${VKSHARE_LIB_HINTS}
+        )
+        find_library(VKSHARE_GL_LIBRARY
+            NAMES GL libGL.so.1
+            HINTS ${VKSHARE_LIB_HINTS}
+        )
+        if(VKSHARE_EGL_LIBRARY AND VKSHARE_GL_LIBRARY)
+            add_executable(vkshare_gl_demo examples/vkshare_gl_demo.c)
+            target_link_libraries(vkshare_gl_demo PRIVATE
+                vkshare Vulkan::Vulkan ${VKSHARE_EGL_LIBRARY} ${VKSHARE_GL_LIBRARY}
+            )
+            if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+                target_compile_options(vkshare_gl_demo PRIVATE -Wall -Wextra)
+                if(UNIX AND NOT APPLE)
+                    target_link_options(vkshare_gl_demo PRIVATE "-Wl,--allow-shlib-undefined")
+                endif()
+            endif()
+            add_test(NAME vkshare_gl_demo COMMAND vkshare_gl_demo)
+        endif()
+    endif()
+
+    option(VKSHARE_BUILD_HIP_DEMO "Build the optional AMD ROCm/HIP OPAQUE_FD interop scaffold" ON)
+    if(VKSHARE_BUILD_HIP_DEMO)
+        find_path(VKSHARE_HIP_INCLUDE_DIR
+            NAMES hip/hip_runtime_api.h
+            HINTS /opt/rocm/include /usr/include
+        )
+        find_library(VKSHARE_HIP_LIBRARY
+            NAMES amdhip64
+            HINTS /opt/rocm/lib /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib
+        )
+        if(VKSHARE_HIP_INCLUDE_DIR AND VKSHARE_HIP_LIBRARY)
+            add_executable(vkshare_hip_demo examples/vkshare_hip_demo.c)
+            target_include_directories(vkshare_hip_demo PRIVATE ${VKSHARE_HIP_INCLUDE_DIR})
+            target_link_libraries(vkshare_hip_demo PRIVATE vkshare Vulkan::Vulkan ${VKSHARE_HIP_LIBRARY})
+            if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+                target_compile_options(vkshare_hip_demo PRIVATE -Wall -Wextra)
+                if(UNIX AND NOT APPLE)
+                    target_link_options(vkshare_hip_demo PRIVATE "-Wl,--allow-shlib-undefined")
+                endif()
+            endif()
+            add_test(NAME vkshare_hip_demo COMMAND vkshare_hip_demo)
+        endif()
+    endif()
+
+    option(VKSHARE_BUILD_L0_DEMO "Build the optional Intel Level Zero DMA-BUF interop scaffold" ON)
+    if(VKSHARE_BUILD_L0_DEMO)
+        find_path(VKSHARE_L0_INCLUDE_DIR
+            NAMES level_zero/ze_api.h
+            HINTS /usr/include /usr/local/include
+        )
+        find_library(VKSHARE_L0_LIBRARY
+            NAMES ze_loader libze_loader.so.1
+            HINTS ${VKSHARE_LIB_HINTS}
+        )
+        if(VKSHARE_L0_INCLUDE_DIR AND VKSHARE_L0_LIBRARY)
+            add_executable(vkshare_l0_demo examples/vkshare_l0_demo.c)
+            target_include_directories(vkshare_l0_demo PRIVATE ${VKSHARE_L0_INCLUDE_DIR})
+            target_link_libraries(vkshare_l0_demo PRIVATE vkshare Vulkan::Vulkan ${VKSHARE_L0_LIBRARY})
+            if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+                target_compile_options(vkshare_l0_demo PRIVATE -Wall -Wextra)
+                if(UNIX AND NOT APPLE)
+                    target_link_options(vkshare_l0_demo PRIVATE "-Wl,--allow-shlib-undefined")
+                endif()
+            endif()
+            add_test(NAME vkshare_l0_demo COMMAND vkshare_l0_demo)
+        endif()
+    endif()
 endif()
