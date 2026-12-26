@@ -81,6 +81,7 @@ if(VKSHARE_BUILD_TESTS)
     add_test(NAME vkshare_ipc_test COMMAND vkshare_test --ipc)
     add_test(NAME vkshare_buffer_ipc_test COMMAND vkshare_test --ipc-buffer)
     add_test(NAME vkshare_timeline_test COMMAND vkshare_test --timeline)
+    add_test(NAME vkshare_sync_fd_test COMMAND vkshare_test --sync-fd)
 
     option(VKSHARE_BUILD_GBM_DEMO "Build the optional GBM DMA-BUF import demo" ON)
     if(VKSHARE_BUILD_GBM_DEMO)

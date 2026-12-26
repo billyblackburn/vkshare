@@ -219,6 +219,9 @@ static VkResult map_memory_handle_type(vkshare_handle_type_t handle_type,
         case VKSHARE_HANDLE_OPAQUE_FD:
             *out_bit = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
             return VK_SUCCESS;
+        case VKSHARE_HANDLE_SYNC_FD:
+            set_error("VKSHARE_HANDLE_SYNC_FD is for binary external semaphores only, not memory");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
         default:
             set_error("unknown handle type %d (expected VKSHARE_HANDLE_DMA_BUF or VKSHARE_HANDLE_OPAQUE_FD)",
                       (int)handle_type);
@@ -697,6 +700,20 @@ void vkshare_device_destroy(vkshare_device_t *device) {
     free(device);
 }
 
+static VkExternalSemaphoreFeatureFlags query_semaphore_features(
+    const vkshare_device_t *device,
+    VkExternalSemaphoreHandleTypeFlagBits handle_bit) {
+    VkPhysicalDeviceExternalSemaphoreInfo semaphore_info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+        .handleType = handle_bit,
+    };
+    VkExternalSemaphoreProperties semaphore_props = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES,
+    };
+    vkGetPhysicalDeviceExternalSemaphoreProperties(device->physical_device, &semaphore_info, &semaphore_props);
+    return semaphore_props.externalSemaphoreFeatures;
+}
+
 VkResult vkshare_device_caps(const vkshare_device_t *device, vkshare_caps_t *out_caps) {
     clear_error();
     if (!device || !out_caps) {
@@ -743,20 +760,19 @@ VkResult vkshare_device_caps(const vkshare_device_t *device, vkshare_caps_t *out
                         VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0);
     }
 
-    VkPhysicalDeviceExternalSemaphoreInfo semaphore_info = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
-        .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
-    };
-    VkExternalSemaphoreProperties semaphore_props = {
-        .sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES,
-    };
-    vkGetPhysicalDeviceExternalSemaphoreProperties(device->physical_device, &semaphore_info, &semaphore_props);
+    VkExternalSemaphoreFeatureFlags opaque_features =
+        query_semaphore_features(device, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT);
     out_caps->semaphore_opaque_fd_export =
-        (VkBool32)((semaphore_props.externalSemaphoreFeatures &
-                    VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) != 0);
+        (VkBool32)((opaque_features & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) != 0);
     out_caps->semaphore_opaque_fd_import =
-        (VkBool32)((semaphore_props.externalSemaphoreFeatures &
-                    VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT) != 0);
+        (VkBool32)((opaque_features & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT) != 0);
+
+    VkExternalSemaphoreFeatureFlags sync_fd_features =
+        query_semaphore_features(device, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT);
+    out_caps->semaphore_sync_fd_export =
+        (VkBool32)((sync_fd_features & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) != 0);
+    out_caps->semaphore_sync_fd_import =
+        (VkBool32)((sync_fd_features & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT) != 0);
     return VK_SUCCESS;
 }
 
@@ -1456,15 +1472,39 @@ void vkshare_buffer_destroy(const vkshare_device_t *device, vkshare_buffer_t *bu
     memset(buffer, 0, sizeof(*buffer));
 }
 
+static VkResult map_semaphore_handle_type(vkshare_handle_type_t handle_type,
+                                            VkExternalSemaphoreHandleTypeFlagBits *out_bit) {
+    switch (handle_type) {
+        case VKSHARE_HANDLE_OPAQUE_FD:
+            *out_bit = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+            return VK_SUCCESS;
+        case VKSHARE_HANDLE_SYNC_FD:
+            *out_bit = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+            return VK_SUCCESS;
+        case VKSHARE_HANDLE_DMA_BUF:
+            set_error("external semaphores support VKSHARE_HANDLE_OPAQUE_FD or VKSHARE_HANDLE_SYNC_FD, not VKSHARE_HANDLE_DMA_BUF");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        default:
+            set_error("unknown semaphore handle type %d (expected VKSHARE_HANDLE_OPAQUE_FD or VKSHARE_HANDLE_SYNC_FD)",
+                      (int)handle_type);
+            return VK_ERROR_INITIALIZATION_FAILED;
+    }
+}
+
 static VkResult validate_semaphore_info(const vkshare_device_t *device,
                                         const vkshare_semaphore_info_t *info,
                                         VkBool32 for_import) {
+    VkExternalSemaphoreHandleTypeFlagBits handle_bit;
     if (!device || !info) {
         set_error("device and info must not be NULL");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (info->handle_type != VKSHARE_HANDLE_OPAQUE_FD) {
-        set_error("external semaphores currently support VKSHARE_HANDLE_OPAQUE_FD only");
+    VkResult r = map_semaphore_handle_type(info->handle_type, &handle_bit);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    if (info->handle_type == VKSHARE_HANDLE_SYNC_FD && info->timeline != VK_FALSE) {
+        set_error("SYNC_FD external semaphores support binary semaphores only (timeline must be VK_FALSE)");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (!device->has_external_semaphore_fd_ext ||
@@ -1484,6 +1524,103 @@ static VkResult validate_semaphore_info(const vkshare_device_t *device,
     return VK_SUCCESS;
 }
 
+static VkResult import_sync_fd_into_vk_semaphore(const vkshare_device_t *device,
+                                                 VkSemaphore semaphore,
+                                                 int fd) {
+    if (fd < -1) {
+        set_error("SYNC_FD import fd must be >= 0 or -1 (already signaled); got %d", fd);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    if (!device->has_external_semaphore_fd_ext || !device->import_semaphore_fd) {
+        set_error("external semaphores require VK_KHR_external_semaphore_fd enabled on the device");
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    VkExternalSemaphoreFeatureFlags features =
+        query_semaphore_features(device, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT);
+    if ((features & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT) == 0) {
+        set_error("SYNC_FD external semaphore import is not supported by this Vulkan device");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    int dup_fd = -1;
+    if (fd >= 0) {
+        dup_fd = dup_cloexec(fd);
+        if (dup_fd < 0) {
+            set_error("dup(%d) failed: %s", fd, strerror(errno));
+            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        }
+    }
+    VkImportSemaphoreFdInfoKHR import_info = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+        .semaphore = semaphore,
+        .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+        .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+        .fd = dup_fd,
+    };
+    VkResult r = device->import_semaphore_fd(device->device, &import_info);
+    if (r != VK_SUCCESS) {
+        set_error("vkImportSemaphoreFdKHR (SYNC_FD) failed (%s); ensure fd is a valid Linux sync_file fd or -1",
+                  vk_result_name(r));
+        if (dup_fd >= 0) {
+            close(dup_fd);
+        }
+        return r;
+    }
+    return VK_SUCCESS;
+}
+
+VkResult vkshare_create_semaphore(const vkshare_device_t *device,
+                                  const vkshare_semaphore_info_t *info,
+                                  vkshare_semaphore_t *out_semaphore) {
+    clear_error();
+    if (!out_semaphore) {
+        set_error("out_semaphore must not be NULL");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    memset(out_semaphore, 0, sizeof(*out_semaphore));
+    VkResult r = validate_semaphore_info(device, info, VK_FALSE);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    VkExternalSemaphoreHandleTypeFlagBits handle_bit;
+    r = map_semaphore_handle_type(info->handle_type, &handle_bit);
+    if (r != VK_SUCCESS) {
+        return r;
+    }
+    VkExternalSemaphoreFeatureFlags features = query_semaphore_features(device, handle_bit);
+    if ((features & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) == 0) {
+        set_error("%s external semaphore export is not supported by this Vulkan device",
+                  info->handle_type == VKSHARE_HANDLE_SYNC_FD ? "SYNC_FD" : "OPAQUE_FD");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+
+    VkSemaphoreTypeCreateInfo type_info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        .semaphoreType = info->timeline ? VK_SEMAPHORE_TYPE_TIMELINE : VK_SEMAPHORE_TYPE_BINARY,
+        .initialValue = info->timeline ? info->initial_value : 0,
+    };
+    VkExportSemaphoreCreateInfo export_info = {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+        .handleTypes = handle_bit,
+    };
+    VkSemaphoreCreateInfo create_info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        .pNext = &export_info,
+    };
+    if (info->timeline) {
+        export_info.pNext = &type_info;
+    }
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+    r = vkCreateSemaphore(device->device, &create_info, NULL, &semaphore);
+    if (r != VK_SUCCESS) {
+        set_error("vkCreateSemaphore (exportable) failed (%s)", vk_result_name(r));
+        return r;
+    }
+    out_semaphore->semaphore = semaphore;
+    out_semaphore->timeline = info->timeline;
+    out_semaphore->handle_type = info->handle_type;
+    return VK_SUCCESS;
+}
+
 VkResult vkshare_export_semaphore(const vkshare_device_t *device,
                                   const vkshare_semaphore_info_t *info,
                                   vkshare_semaphore_t *out_semaphore,
@@ -1495,6 +1632,11 @@ VkResult vkshare_export_semaphore(const vkshare_device_t *device,
     }
     memset(out_semaphore, 0, sizeof(*out_semaphore));
     *out_fd = -1;
+    if (info && info->handle_type == VKSHARE_HANDLE_SYNC_FD) {
+        set_error("SYNC_FD semaphores must be signaled on a queue before exporting an fd; "
+                  "use vkshare_create_semaphore() followed by vkshare_export_sync_fd() after vkQueueSubmit");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     VkResult r = validate_semaphore_info(device, info, VK_FALSE);
     if (r != VK_SUCCESS) {
         return r;
@@ -1544,8 +1686,81 @@ VkResult vkshare_export_semaphore(const vkshare_device_t *device,
     }
     out_semaphore->semaphore = semaphore;
     out_semaphore->timeline = info->timeline;
+    out_semaphore->handle_type = VKSHARE_HANDLE_OPAQUE_FD;
     *out_fd = fd;
     return VK_SUCCESS;
+}
+
+VkResult vkshare_export_sync_fd(const vkshare_device_t *device,
+                                const vkshare_semaphore_t *semaphore,
+                                int *out_fd) {
+    clear_error();
+    if (!device || !semaphore || !out_fd) {
+        set_error("device, semaphore, and out_fd must not be NULL");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    *out_fd = -1;
+    if (semaphore->semaphore == VK_NULL_HANDLE) {
+        set_error("semaphore handle must not be VK_NULL_HANDLE");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (semaphore->timeline) {
+        set_error("SYNC_FD export supports binary semaphores only");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (semaphore->handle_type != VKSHARE_HANDLE_SYNC_FD) {
+        set_error("vkshare_export_sync_fd() requires a semaphore created with VKSHARE_HANDLE_SYNC_FD");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!device->has_external_semaphore_fd_ext || !device->get_semaphore_fd) {
+        set_error("external semaphores require VK_KHR_external_semaphore_fd enabled on the device");
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    VkExternalSemaphoreFeatureFlags features =
+        query_semaphore_features(device, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT);
+    if ((features & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) == 0) {
+        set_error("SYNC_FD external semaphore export is not supported by this Vulkan device");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkSemaphoreGetFdInfoKHR get_fd_info = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+        .semaphore = semaphore->semaphore,
+        .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+    };
+    int fd = -1;
+    VkResult r = device->get_semaphore_fd(device->device, &get_fd_info, &fd);
+    if (r != VK_SUCCESS) {
+        set_error("vkGetSemaphoreFdKHR (SYNC_FD) failed (%s)", vk_result_name(r));
+        return r;
+    }
+    if (fd >= 0) {
+        r = ensure_fd_cloexec(fd, "sync_fd semaphore");
+        if (r != VK_SUCCESS) {
+            close(fd);
+            return r;
+        }
+    }
+    *out_fd = fd;
+    return VK_SUCCESS;
+}
+
+VkResult vkshare_import_sync_fd(const vkshare_device_t *device,
+                                vkshare_semaphore_t *semaphore,
+                                int fd) {
+    clear_error();
+    if (!device || !semaphore) {
+        set_error("device and semaphore must not be NULL");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (semaphore->semaphore == VK_NULL_HANDLE) {
+        set_error("semaphore handle must not be VK_NULL_HANDLE");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (semaphore->timeline) {
+        set_error("SYNC_FD import supports binary semaphores only");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    return import_sync_fd_into_vk_semaphore(device, semaphore->semaphore, fd);
 }
 
 VkResult vkshare_import_semaphore(const vkshare_device_t *device,
@@ -1558,13 +1773,44 @@ VkResult vkshare_import_semaphore(const vkshare_device_t *device,
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     memset(out_semaphore, 0, sizeof(*out_semaphore));
-    if (fd < 0) {
-        set_error("fd must be a valid non-negative file descriptor (got %d)", fd);
-        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    }
     VkResult r = validate_semaphore_info(device, info, VK_TRUE);
     if (r != VK_SUCCESS) {
         return r;
+    }
+    if (info->handle_type == VKSHARE_HANDLE_SYNC_FD) {
+        if (fd < -1) {
+            set_error("SYNC_FD import fd must be >= 0 or -1 (already signaled); got %d", fd);
+            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        }
+        VkExternalSemaphoreFeatureFlags features =
+            query_semaphore_features(device, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT);
+        if ((features & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT) == 0) {
+            set_error("SYNC_FD external semaphore import is not supported by this Vulkan device");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        VkSemaphoreCreateInfo create_info = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        };
+        VkSemaphore semaphore = VK_NULL_HANDLE;
+        r = vkCreateSemaphore(device->device, &create_info, NULL, &semaphore);
+        if (r != VK_SUCCESS) {
+            set_error("vkCreateSemaphore (SYNC_FD import target) failed (%s)", vk_result_name(r));
+            return r;
+        }
+        r = import_sync_fd_into_vk_semaphore(device, semaphore, fd);
+        if (r != VK_SUCCESS) {
+            vkDestroySemaphore(device->device, semaphore, NULL);
+            return r;
+        }
+        out_semaphore->semaphore = semaphore;
+        out_semaphore->timeline = VK_FALSE;
+        out_semaphore->handle_type = VKSHARE_HANDLE_SYNC_FD;
+        return VK_SUCCESS;
+    }
+
+    if (fd < 0) {
+        set_error("fd must be a valid non-negative file descriptor (got %d)", fd);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     }
 
     VkSemaphoreTypeCreateInfo type_info = {
@@ -1605,6 +1851,7 @@ VkResult vkshare_import_semaphore(const vkshare_device_t *device,
     }
     out_semaphore->semaphore = semaphore;
     out_semaphore->timeline = info->timeline;
+    out_semaphore->handle_type = VKSHARE_HANDLE_OPAQUE_FD;
     return VK_SUCCESS;
 }
 

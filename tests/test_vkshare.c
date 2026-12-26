@@ -16,6 +16,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2706,6 +2707,813 @@ static int run_timeline_suite(app_device_t *a, app_device_t *b, const vkshare_im
     return 0;
 }
 
+static int run_sync_fd_pingpong_image(app_device_t *a, app_device_t *b,
+                                      const vkshare_image_info_t *config) {
+    int rc = 1;
+    int queues_used = 0;
+    vkshare_image_t exported = {0};
+    vkshare_image_t imported = {0};
+    staging_buffer_t up = {0};
+    staging_buffer_t down = {0};
+    vkshare_semaphore_t ab_a[PINGPONG_ITERS] = {0};
+    vkshare_semaphore_t ab_b[PINGPONG_ITERS] = {0};
+    vkshare_semaphore_t ba_b[PINGPONG_ITERS] = {0};
+    vkshare_semaphore_t ba_a[PINGPONG_ITERS] = {0};
+    VkCommandBuffer cmds_a[PINGPONG_ITERS] = {0};
+    VkCommandBuffer cmds_b[PINGPONG_ITERS] = {0};
+    VkDeviceSize data_size = (VkDeviceSize)TEST_WIDTH * TEST_HEIGHT * 4u;
+    VkDeviceSize total_size = data_size * PINGPONG_ITERS;
+    vkshare_semaphore_info_t si = {
+        .handle_type = VKSHARE_HANDLE_SYNC_FD,
+        .timeline = VK_FALSE,
+        .initial_value = 0,
+    };
+    VkResult r = export_import_image_pair(a, b, config, &exported, &imported);
+    if (r != VK_SUCCESS) {
+        return 1;
+    }
+    if (create_staging_buffer(a, total_size, &up) != 0 || create_staging_buffer(b, total_size, &down) != 0) {
+        goto cleanup;
+    }
+    for (uint32_t i = 0; i < PINGPONG_ITERS; ++i) {
+        fill_pattern_variant((uint8_t *)up.mapped + (size_t)i * data_size, TEST_WIDTH, TEST_HEIGHT, i);
+    }
+    memset(down.mapped, 0, (size_t)total_size);
+    vkFlushMappedMemoryRanges(a->device, 1, &(VkMappedMemoryRange){
+        .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+        .memory = up.memory,
+        .offset = 0,
+        .size = VK_WHOLE_SIZE,
+    });
+    for (uint32_t i = 0; i < PINGPONG_ITERS; ++i) {
+        if (vkshare_create_semaphore(a->share, &si, &ab_a[i]) != VK_SUCCESS ||
+            (i < PINGPONG_ITERS - 1 && vkshare_create_semaphore(b->share, &si, &ba_b[i]) != VK_SUCCESS)) {
+            fprintf(stderr, "sync_fd image pingpong create semaphore failed: %s\n", vkshare_last_error());
+            goto cleanup;
+        }
+    }
+    VkCommandBufferAllocateInfo cmd_info = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = a->command_pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = PINGPONG_ITERS,
+    };
+    if (vkAllocateCommandBuffers(a->device, &cmd_info, cmds_a) != VK_SUCCESS) {
+        fprintf(stderr, "sync_fd image pingpong alloc cmds A failed\n");
+        goto cleanup;
+    }
+    cmd_info.commandPool = b->command_pool;
+    if (vkAllocateCommandBuffers(b->device, &cmd_info, cmds_b) != VK_SUCCESS) {
+        fprintf(stderr, "sync_fd image pingpong alloc cmds B failed\n");
+        goto cleanup;
+    }
+    VkImageSubresourceRange range = {
+        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+        .baseMipLevel = 0,
+        .levelCount = 1,
+        .baseArrayLayer = 0,
+        .layerCount = 1,
+    };
+    for (uint32_t i = 0; i < PINGPONG_ITERS; ++i) {
+        VkBufferImageCopy copy_a = {
+            .bufferOffset = data_size * i,
+            .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
+            .imageExtent = {TEST_WIDTH, TEST_HEIGHT, 1},
+        };
+        if (begin_command(cmds_a[i], "sync_fd img pp A") != 0) {
+            goto cleanup;
+        }
+        VkImageMemoryBarrier ba = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = i > 0 ? VK_ACCESS_TRANSFER_WRITE_BIT : 0,
+            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = i > 0 ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = exported.image,
+            .subresourceRange = range,
+        };
+        vkCmdPipelineBarrier(cmds_a[i],
+                             i > 0 ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ba);
+        vkCmdCopyBufferToImage(cmds_a[i], up.buffer, exported.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy_a);
+        if (vkEndCommandBuffer(cmds_a[i]) != VK_SUCCESS) {
+            goto cleanup;
+        }
+        if (begin_command(cmds_b[i], "sync_fd img pp B") != 0) {
+            goto cleanup;
+        }
+        VkImageMemoryBarrier bb = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = 0,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = imported.image,
+            .subresourceRange = range,
+        };
+        vkCmdPipelineBarrier(cmds_b[i], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 0, NULL, 1, &bb);
+        vkCmdCopyImageToBuffer(cmds_b[i], imported.image, VK_IMAGE_LAYOUT_GENERAL, down.buffer, 1, &copy_a);
+        if (vkEndCommandBuffer(cmds_b[i]) != VK_SUCCESS) {
+            goto cleanup;
+        }
+    }
+    vkResetFences(a->device, 1, &a->fence);
+    vkResetFences(b->device, 1, &b->fence);
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    for (uint32_t i = 0; i < PINGPONG_ITERS; ++i) {
+        VkSubmitInfo submit_a = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .waitSemaphoreCount = i > 0 ? 1u : 0u,
+            .pWaitSemaphores = i > 0 ? &ba_a[i - 1].semaphore : NULL,
+            .pWaitDstStageMask = i > 0 ? &wait_stage : NULL,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &cmds_a[i],
+            .signalSemaphoreCount = 1,
+            .pSignalSemaphores = &ab_a[i].semaphore,
+        };
+        queues_used = 1;
+        r = vkQueueSubmit(a->queue, 1, &submit_a, i == PINGPONG_ITERS - 1 ? a->fence : VK_NULL_HANDLE);
+        if (r != VK_SUCCESS) {
+            fprintf(stderr, "sync_fd image pingpong submit A[%u] failed: %d\n", i, (int)r);
+            goto cleanup;
+        }
+        int fd_ab = -1;
+        r = vkshare_export_sync_fd(a->share, &ab_a[i], &fd_ab);
+        if (r != VK_SUCCESS) {
+            fprintf(stderr, "sync_fd image pingpong export A->B[%u] failed: %s\n", i, vkshare_last_error());
+            goto cleanup;
+        }
+        r = vkshare_import_semaphore(b->share, &si, fd_ab, &ab_b[i]);
+        if (fd_ab >= 0) close(fd_ab);
+        if (r != VK_SUCCESS) {
+            fprintf(stderr, "sync_fd image pingpong import A->B[%u] failed: %s\n", i, vkshare_last_error());
+            goto cleanup;
+        }
+        int b_signal = i < PINGPONG_ITERS - 1;
+        VkSubmitInfo submit_b = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .waitSemaphoreCount = 1,
+            .pWaitSemaphores = &ab_b[i].semaphore,
+            .pWaitDstStageMask = &wait_stage,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &cmds_b[i],
+            .signalSemaphoreCount = b_signal ? 1u : 0u,
+            .pSignalSemaphores = b_signal ? &ba_b[i].semaphore : NULL,
+        };
+        r = vkQueueSubmit(b->queue, 1, &submit_b, i == PINGPONG_ITERS - 1 ? b->fence : VK_NULL_HANDLE);
+        if (r != VK_SUCCESS) {
+            fprintf(stderr, "sync_fd image pingpong submit B[%u] failed: %d\n", i, (int)r);
+            goto cleanup;
+        }
+        if (b_signal) {
+            int fd_ba = -1;
+            r = vkshare_export_sync_fd(b->share, &ba_b[i], &fd_ba);
+            if (r != VK_SUCCESS) {
+                fprintf(stderr, "sync_fd image pingpong export B->A[%u] failed: %s\n", i, vkshare_last_error());
+                goto cleanup;
+            }
+            r = vkshare_import_semaphore(a->share, &si, fd_ba, &ba_a[i]);
+            if (fd_ba >= 0) close(fd_ba);
+            if (r != VK_SUCCESS) {
+                fprintf(stderr, "sync_fd image pingpong import B->A[%u] failed: %s\n", i, vkshare_last_error());
+                goto cleanup;
+            }
+        }
+    }
+    if (wait_fence(a->device, a->fence, "sync_fd image pp A") != 0 ||
+        wait_fence(b->device, b->fence, "sync_fd image pp B") != 0) {
+        goto cleanup;
+    }
+    vkInvalidateMappedMemoryRanges(b->device, 1, &(VkMappedMemoryRange){
+        .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+        .memory = down.memory,
+        .offset = 0,
+        .size = VK_WHOLE_SIZE,
+    });
+    for (uint32_t i = 0; i < PINGPONG_ITERS; ++i) {
+        const uint8_t *got = (const uint8_t *)down.mapped + (size_t)i * data_size;
+        size_t mismatch = count_pattern_mismatches_variant(got, TEST_WIDTH, TEST_HEIGHT, i);
+        if (mismatch != 0) {
+            fprintf(stderr, "sync_fd image pingpong pass %u mismatch: %zu pixel(s)\n", i, mismatch);
+            goto cleanup;
+        }
+    }
+    printf("[ok] image SYNC_FD pipelined ping-pong (%u GPU passes, no vkDeviceWaitIdle)\n", PINGPONG_ITERS);
+    rc = 0;
+
+cleanup:
+    if (queues_used && rc != 0) {
+        vkQueueWaitIdle(a->queue);
+        vkQueueWaitIdle(b->queue);
+    }
+    if (cmds_a[0] != VK_NULL_HANDLE) vkFreeCommandBuffers(a->device, a->command_pool, PINGPONG_ITERS, cmds_a);
+    if (cmds_b[0] != VK_NULL_HANDLE) vkFreeCommandBuffers(b->device, b->command_pool, PINGPONG_ITERS, cmds_b);
+    for (uint32_t i = 0; i < PINGPONG_ITERS; ++i) {
+        if (ab_a[i].semaphore != VK_NULL_HANDLE) vkshare_semaphore_destroy(a->share, &ab_a[i]);
+        if (ab_b[i].semaphore != VK_NULL_HANDLE) vkshare_semaphore_destroy(b->share, &ab_b[i]);
+        if (ba_b[i].semaphore != VK_NULL_HANDLE) vkshare_semaphore_destroy(b->share, &ba_b[i]);
+        if (ba_a[i].semaphore != VK_NULL_HANDLE) vkshare_semaphore_destroy(a->share, &ba_a[i]);
+    }
+    destroy_staging_buffer(b, &down);
+    destroy_staging_buffer(a, &up);
+    if (imported.image != VK_NULL_HANDLE || imported.memory != VK_NULL_HANDLE) {
+        vkshare_image_destroy(b->share, &imported);
+    }
+    if (exported.image != VK_NULL_HANDLE || exported.memory != VK_NULL_HANDLE) {
+        vkshare_image_destroy(a->share, &exported);
+    }
+    return rc;
+}
+
+static int run_sync_fd_pingpong_buffer(app_device_t *a, app_device_t *b,
+                                       const vkshare_buffer_info_t *config) {
+    int rc = 1;
+    int queues_used = 0;
+    vkshare_buffer_t exported = {0};
+    vkshare_buffer_t imported = {0};
+    staging_buffer_t up = {0};
+    staging_buffer_t down = {0};
+    vkshare_semaphore_t ab_a[PINGPONG_ITERS] = {0};
+    vkshare_semaphore_t ab_b[PINGPONG_ITERS] = {0};
+    vkshare_semaphore_t ba_b[PINGPONG_ITERS] = {0};
+    vkshare_semaphore_t ba_a[PINGPONG_ITERS] = {0};
+    VkCommandBuffer cmds_a[PINGPONG_ITERS] = {0};
+    VkCommandBuffer cmds_b[PINGPONG_ITERS] = {0};
+    VkDeviceSize data_size = config->size;
+    VkDeviceSize total_size = data_size * PINGPONG_ITERS;
+    vkshare_semaphore_info_t si = {
+        .handle_type = VKSHARE_HANDLE_SYNC_FD,
+        .timeline = VK_FALSE,
+        .initial_value = 0,
+    };
+    VkResult r = export_import_buffer_pair(a, b, config, &exported, &imported);
+    if (r != VK_SUCCESS) {
+        return 1;
+    }
+    if (create_staging_buffer(a, total_size, &up) != 0 || create_staging_buffer(b, total_size, &down) != 0) {
+        goto cleanup;
+    }
+    for (uint32_t i = 0; i < PINGPONG_ITERS; ++i) {
+        fill_buffer_pattern((uint8_t *)up.mapped + (size_t)i * data_size, (size_t)data_size, i);
+    }
+    memset(down.mapped, 0, (size_t)total_size);
+    vkFlushMappedMemoryRanges(a->device, 1, &(VkMappedMemoryRange){
+        .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+        .memory = up.memory,
+        .offset = 0,
+        .size = VK_WHOLE_SIZE,
+    });
+    for (uint32_t i = 0; i < PINGPONG_ITERS; ++i) {
+        if (vkshare_create_semaphore(a->share, &si, &ab_a[i]) != VK_SUCCESS ||
+            (i < PINGPONG_ITERS - 1 && vkshare_create_semaphore(b->share, &si, &ba_b[i]) != VK_SUCCESS)) {
+            fprintf(stderr, "sync_fd buffer pingpong create semaphore failed: %s\n", vkshare_last_error());
+            goto cleanup;
+        }
+    }
+    VkCommandBufferAllocateInfo cmd_info = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = a->command_pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = PINGPONG_ITERS,
+    };
+    if (vkAllocateCommandBuffers(a->device, &cmd_info, cmds_a) != VK_SUCCESS) {
+        goto cleanup;
+    }
+    cmd_info.commandPool = b->command_pool;
+    if (vkAllocateCommandBuffers(b->device, &cmd_info, cmds_b) != VK_SUCCESS) {
+        goto cleanup;
+    }
+    for (uint32_t i = 0; i < PINGPONG_ITERS; ++i) {
+        VkBufferCopy copy_a = {.srcOffset = data_size * i, .dstOffset = 0, .size = data_size};
+        VkBufferCopy copy_b = {.srcOffset = 0, .dstOffset = data_size * i, .size = data_size};
+        if (begin_command(cmds_a[i], "sync_fd buf pp A") != 0) {
+            goto cleanup;
+        }
+        if (i > 0) {
+            VkBufferMemoryBarrier barrier_a = {
+                .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .buffer = exported.buffer,
+                .offset = 0,
+                .size = data_size,
+            };
+            vkCmdPipelineBarrier(cmds_a[i], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, NULL, 1, &barrier_a, 0, NULL);
+        }
+        vkCmdCopyBuffer(cmds_a[i], up.buffer, exported.buffer, 1, &copy_a);
+        if (vkEndCommandBuffer(cmds_a[i]) != VK_SUCCESS) {
+            goto cleanup;
+        }
+        if (begin_command(cmds_b[i], "sync_fd buf pp B") != 0) {
+            goto cleanup;
+        }
+        vkCmdCopyBuffer(cmds_b[i], imported.buffer, down.buffer, 1, &copy_b);
+        if (vkEndCommandBuffer(cmds_b[i]) != VK_SUCCESS) {
+            goto cleanup;
+        }
+    }
+    vkResetFences(a->device, 1, &a->fence);
+    vkResetFences(b->device, 1, &b->fence);
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    for (uint32_t i = 0; i < PINGPONG_ITERS; ++i) {
+        VkSubmitInfo submit_a = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .waitSemaphoreCount = i > 0 ? 1u : 0u,
+            .pWaitSemaphores = i > 0 ? &ba_a[i - 1].semaphore : NULL,
+            .pWaitDstStageMask = i > 0 ? &wait_stage : NULL,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &cmds_a[i],
+            .signalSemaphoreCount = 1,
+            .pSignalSemaphores = &ab_a[i].semaphore,
+        };
+        queues_used = 1;
+        r = vkQueueSubmit(a->queue, 1, &submit_a, i == PINGPONG_ITERS - 1 ? a->fence : VK_NULL_HANDLE);
+        if (r != VK_SUCCESS) {
+            fprintf(stderr, "sync_fd buffer pingpong submit A[%u] failed: %d\n", i, (int)r);
+            goto cleanup;
+        }
+        int fd_ab = -1;
+        r = vkshare_export_sync_fd(a->share, &ab_a[i], &fd_ab);
+        if (r != VK_SUCCESS) {
+            fprintf(stderr, "sync_fd buffer pingpong export A->B[%u] failed: %s\n", i, vkshare_last_error());
+            goto cleanup;
+        }
+        r = vkshare_import_semaphore(b->share, &si, fd_ab, &ab_b[i]);
+        if (fd_ab >= 0) close(fd_ab);
+        if (r != VK_SUCCESS) {
+            fprintf(stderr, "sync_fd buffer pingpong import A->B[%u] failed: %s\n", i, vkshare_last_error());
+            goto cleanup;
+        }
+        int b_signal = i < PINGPONG_ITERS - 1;
+        VkSubmitInfo submit_b = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .waitSemaphoreCount = 1,
+            .pWaitSemaphores = &ab_b[i].semaphore,
+            .pWaitDstStageMask = &wait_stage,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &cmds_b[i],
+            .signalSemaphoreCount = b_signal ? 1u : 0u,
+            .pSignalSemaphores = b_signal ? &ba_b[i].semaphore : NULL,
+        };
+        r = vkQueueSubmit(b->queue, 1, &submit_b, i == PINGPONG_ITERS - 1 ? b->fence : VK_NULL_HANDLE);
+        if (r != VK_SUCCESS) {
+            fprintf(stderr, "sync_fd buffer pingpong submit B[%u] failed: %d\n", i, (int)r);
+            goto cleanup;
+        }
+        if (b_signal) {
+            int fd_ba = -1;
+            r = vkshare_export_sync_fd(b->share, &ba_b[i], &fd_ba);
+            if (r != VK_SUCCESS) {
+                fprintf(stderr, "sync_fd buffer pingpong export B->A[%u] failed: %s\n", i, vkshare_last_error());
+                goto cleanup;
+            }
+            r = vkshare_import_semaphore(a->share, &si, fd_ba, &ba_a[i]);
+            if (fd_ba >= 0) close(fd_ba);
+            if (r != VK_SUCCESS) {
+                fprintf(stderr, "sync_fd buffer pingpong import B->A[%u] failed: %s\n", i, vkshare_last_error());
+                goto cleanup;
+            }
+        }
+    }
+    if (wait_fence(a->device, a->fence, "sync_fd buffer pp A") != 0 ||
+        wait_fence(b->device, b->fence, "sync_fd buffer pp B") != 0) {
+        goto cleanup;
+    }
+    vkInvalidateMappedMemoryRanges(b->device, 1, &(VkMappedMemoryRange){
+        .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+        .memory = down.memory,
+        .offset = 0,
+        .size = VK_WHOLE_SIZE,
+    });
+    for (uint32_t i = 0; i < PINGPONG_ITERS; ++i) {
+        const uint8_t *got = (const uint8_t *)down.mapped + (size_t)i * data_size;
+        size_t mismatch = count_buffer_pattern_mismatches(got, (size_t)data_size, i);
+        if (mismatch != 0) {
+            fprintf(stderr, "sync_fd buffer pingpong pass %u mismatch: %zu byte(s)\n", i, mismatch);
+            goto cleanup;
+        }
+    }
+    printf("[ok] buffer SYNC_FD pipelined ping-pong (%u GPU passes, no vkDeviceWaitIdle)\n", PINGPONG_ITERS);
+    rc = 0;
+
+cleanup:
+    if (queues_used && rc != 0) {
+        vkQueueWaitIdle(a->queue);
+        vkQueueWaitIdle(b->queue);
+    }
+    if (cmds_a[0] != VK_NULL_HANDLE) vkFreeCommandBuffers(a->device, a->command_pool, PINGPONG_ITERS, cmds_a);
+    if (cmds_b[0] != VK_NULL_HANDLE) vkFreeCommandBuffers(b->device, b->command_pool, PINGPONG_ITERS, cmds_b);
+    for (uint32_t i = 0; i < PINGPONG_ITERS; ++i) {
+        if (ab_a[i].semaphore != VK_NULL_HANDLE) vkshare_semaphore_destroy(a->share, &ab_a[i]);
+        if (ab_b[i].semaphore != VK_NULL_HANDLE) vkshare_semaphore_destroy(b->share, &ab_b[i]);
+        if (ba_b[i].semaphore != VK_NULL_HANDLE) vkshare_semaphore_destroy(b->share, &ba_b[i]);
+        if (ba_a[i].semaphore != VK_NULL_HANDLE) vkshare_semaphore_destroy(a->share, &ba_a[i]);
+    }
+    destroy_staging_buffer(b, &down);
+    destroy_staging_buffer(a, &up);
+    if (imported.buffer != VK_NULL_HANDLE || imported.memory != VK_NULL_HANDLE) {
+        vkshare_buffer_destroy(b->share, &imported);
+    }
+    if (exported.buffer != VK_NULL_HANDLE || exported.memory != VK_NULL_HANDLE) {
+        vkshare_buffer_destroy(a->share, &exported);
+    }
+    return rc;
+}
+
+static int run_sync_fd_suite(app_device_t *a, app_device_t *b, const vkshare_image_info_t *config,
+                             const vkshare_buffer_info_t *buf_config,
+                             const vkshare_caps_t *caps_a, const vkshare_caps_t *caps_b) {
+    int can_run = caps_a->semaphore_sync_fd_export && caps_a->semaphore_sync_fd_import &&
+                  caps_b->semaphore_sync_fd_export && caps_b->semaphore_sync_fd_import;
+    if (!can_run) {
+        printf("[skip] SYNC_FD semaphore tests skipped: SYNC_FD export/import unavailable\n");
+        return 0;
+    }
+
+    int rc = 1;
+    vkshare_image_t exported = {0};
+    vkshare_image_t imported = {0};
+    staging_buffer_t upload = {0};
+    staging_buffer_t download = {0};
+    vkshare_semaphore_t sem_a = {0};
+    vkshare_semaphore_t sem_b = {0};
+    vkshare_semaphore_t sem_sig = {0};
+    int sync_fd = -1;
+    int queues_used = 0;
+    VkDeviceSize data_size = (VkDeviceSize)TEST_WIDTH * TEST_HEIGHT * 4u;
+    vkshare_semaphore_info_t si = {
+        .handle_type = VKSHARE_HANDLE_SYNC_FD,
+        .timeline = VK_FALSE,
+        .initial_value = 0,
+    };
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkImageSubresourceRange range = {
+        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+        .baseMipLevel = 0,
+        .levelCount = 1,
+        .baseArrayLayer = 0,
+        .layerCount = 1,
+    };
+    VkBufferImageCopy copy_region = {
+        .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
+        .imageExtent = {TEST_WIDTH, TEST_HEIGHT, 1},
+    };
+
+    if (export_import_image_pair(a, b, config, &exported, &imported) != VK_SUCCESS) {
+        goto cleanup;
+    }
+    if (create_staging_buffer(a, data_size, &upload) != 0 ||
+        create_staging_buffer(b, data_size, &download) != 0) {
+        goto cleanup;
+    }
+    if (vkshare_create_semaphore(a->share, &si, &sem_a) != VK_SUCCESS) {
+        fprintf(stderr, "sync_fd vkshare_create_semaphore failed: %s\n", vkshare_last_error());
+        goto cleanup;
+    }
+
+    /* Test 1: single-pass image roundtrip + FD_CLOEXEC + poll() readiness. */
+    fill_pattern_variant((uint8_t *)upload.mapped, TEST_WIDTH, TEST_HEIGHT, 10);
+    memset(download.mapped, 0, (size_t)data_size);
+    vkFlushMappedMemoryRanges(a->device, 1, &(VkMappedMemoryRange){
+        .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+        .memory = upload.memory,
+        .offset = 0,
+        .size = VK_WHOLE_SIZE,
+    });
+    if (vkResetCommandPool(a->device, a->command_pool, 0) != VK_SUCCESS ||
+        vkResetCommandPool(b->device, b->command_pool, 0) != VK_SUCCESS) {
+        goto cleanup;
+    }
+    vkResetFences(a->device, 1, &a->fence);
+    vkResetFences(b->device, 1, &b->fence);
+    if (begin_command(a->command_buffer, "sync_fd t1 A") != 0) goto cleanup;
+    vkCmdPipelineBarrier(a->command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                         &(VkImageMemoryBarrier){
+                             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                             .srcAccessMask = 0,
+                             .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                             .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                             .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                             .image = exported.image,
+                             .subresourceRange = range,
+                         });
+    vkCmdCopyBufferToImage(a->command_buffer, upload.buffer, exported.image,
+                           VK_IMAGE_LAYOUT_GENERAL, 1, &copy_region);
+    if (vkEndCommandBuffer(a->command_buffer) != VK_SUCCESS) goto cleanup;
+
+    if (begin_command(b->command_buffer, "sync_fd t1 B") != 0) goto cleanup;
+    vkCmdPipelineBarrier(b->command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                         &(VkImageMemoryBarrier){
+                             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                             .srcAccessMask = 0,
+                             .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                             .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                             .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                             .image = imported.image,
+                             .subresourceRange = range,
+                         });
+    vkCmdCopyImageToBuffer(b->command_buffer, imported.image, VK_IMAGE_LAYOUT_GENERAL,
+                           download.buffer, 1, &copy_region);
+    if (vkEndCommandBuffer(b->command_buffer) != VK_SUCCESS) goto cleanup;
+
+    queues_used = 1;
+    if (vkQueueSubmit(a->queue, 1, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &a->command_buffer,
+            .signalSemaphoreCount = 1,
+            .pSignalSemaphores = &sem_a.semaphore,
+        }, a->fence) != VK_SUCCESS) {
+        fprintf(stderr, "sync_fd t1 submit A failed\n");
+        goto cleanup;
+    }
+    if (vkshare_export_sync_fd(a->share, &sem_a, &sync_fd) != VK_SUCCESS) {
+        fprintf(stderr, "sync_fd t1 export failed: %s\n", vkshare_last_error());
+        goto cleanup;
+    }
+    if (sync_fd >= 0 && require_cloexec(sync_fd, "exported sync_fd semaphore") != 0) {
+        goto cleanup;
+    }
+    if (vkshare_import_semaphore(b->share, &si, sync_fd, &sem_b) != VK_SUCCESS) {
+        fprintf(stderr, "sync_fd t1 import failed: %s\n", vkshare_last_error());
+        goto cleanup;
+    }
+    if (vkQueueSubmit(b->queue, 1, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .waitSemaphoreCount = 1,
+            .pWaitSemaphores = &sem_b.semaphore,
+            .pWaitDstStageMask = &wait_stage,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &b->command_buffer,
+        }, b->fence) != VK_SUCCESS) {
+        fprintf(stderr, "sync_fd t1 submit B failed\n");
+        goto cleanup;
+    }
+    if (sync_fd >= 0) {
+        struct pollfd pfd = {.fd = sync_fd, .events = POLLIN};
+        int pr = poll(&pfd, 1, 5000);
+        if (pr <= 0 || (pfd.revents & POLLIN) == 0) {
+            fprintf(stderr, "sync_fd poll() failed: pr=%d revents=0x%x errno=%d\n",
+                    pr, pfd.revents, errno);
+            goto cleanup;
+        }
+        close(sync_fd);
+        sync_fd = -1;
+    }
+    if (wait_fence(a->device, a->fence, "sync_fd t1 A") != 0 ||
+        wait_fence(b->device, b->fence, "sync_fd t1 B") != 0) {
+        goto cleanup;
+    }
+    vkInvalidateMappedMemoryRanges(b->device, 1, &(VkMappedMemoryRange){
+        .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+        .memory = download.memory,
+        .offset = 0,
+        .size = VK_WHOLE_SIZE,
+    });
+    if (count_pattern_mismatches_variant((const uint8_t *)download.mapped, TEST_WIDTH, TEST_HEIGHT, 10) != 0) {
+        fprintf(stderr, "sync_fd t1 image pattern mismatch\n");
+        goto cleanup;
+    }
+    printf("[ok] SYNC_FD single-pass export/import + FD_CLOEXEC + poll() readiness\n");
+
+    /* Test 2: fd == -1 (already signaled) import via both entry points. */
+    if (vkshare_import_semaphore(b->share, &si, -1, &sem_sig) != VK_SUCCESS) {
+        fprintf(stderr, "sync_fd vkshare_import_semaphore(-1) failed: %s\n", vkshare_last_error());
+        goto cleanup;
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1 && vkshare_import_sync_fd(b->share, &sem_sig, -1) != VK_SUCCESS) {
+            fprintf(stderr, "sync_fd vkshare_import_sync_fd(-1) failed: %s\n", vkshare_last_error());
+            goto cleanup;
+        }
+        if (vkResetCommandPool(b->device, b->command_pool, 0) != VK_SUCCESS) goto cleanup;
+        vkResetFences(b->device, 1, &b->fence);
+        if (begin_command(b->command_buffer, "sync_fd -1") != 0) goto cleanup;
+        if (vkEndCommandBuffer(b->command_buffer) != VK_SUCCESS) goto cleanup;
+        if (vkQueueSubmit(b->queue, 1, &(VkSubmitInfo){
+                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                .waitSemaphoreCount = 1,
+                .pWaitSemaphores = &sem_sig.semaphore,
+                .pWaitDstStageMask = &wait_stage,
+                .commandBufferCount = 1,
+                .pCommandBuffers = &b->command_buffer,
+            }, b->fence) != VK_SUCCESS) {
+            fprintf(stderr, "sync_fd fd==-1 submit failed (pass %d)\n", pass);
+            goto cleanup;
+        }
+        if (wait_fence(b->device, b->fence, "sync_fd fd==-1") != 0) goto cleanup;
+    }
+    vkshare_semaphore_destroy(b->share, &sem_sig);
+    printf("[ok] SYNC_FD fd == -1 already-signaled import (both APIs)\n");
+
+    /* Test 3: reusable semaphore pair across 4 fence-delimited passes. */
+    for (uint32_t pass = 0; pass < 4; ++pass) {
+        fill_pattern_variant((uint8_t *)upload.mapped, TEST_WIDTH, TEST_HEIGHT, 20 + pass);
+        memset(download.mapped, 0, (size_t)data_size);
+        vkFlushMappedMemoryRanges(a->device, 1, &(VkMappedMemoryRange){
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .memory = upload.memory,
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+        });
+        if (vkResetCommandPool(a->device, a->command_pool, 0) != VK_SUCCESS ||
+            vkResetCommandPool(b->device, b->command_pool, 0) != VK_SUCCESS) {
+            goto cleanup;
+        }
+        vkResetFences(a->device, 1, &a->fence);
+        vkResetFences(b->device, 1, &b->fence);
+        if (begin_command(a->command_buffer, "sync_fd reuse A") != 0) goto cleanup;
+        vkCmdPipelineBarrier(a->command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                             &(VkImageMemoryBarrier){
+                                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                 .srcAccessMask = 0,
+                                 .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                 .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                 .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                 .image = exported.image,
+                                 .subresourceRange = range,
+                             });
+        vkCmdCopyBufferToImage(a->command_buffer, upload.buffer, exported.image,
+                               VK_IMAGE_LAYOUT_GENERAL, 1, &copy_region);
+        if (vkEndCommandBuffer(a->command_buffer) != VK_SUCCESS) goto cleanup;
+        if (begin_command(b->command_buffer, "sync_fd reuse B") != 0) goto cleanup;
+        vkCmdPipelineBarrier(b->command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                             &(VkImageMemoryBarrier){
+                                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                 .srcAccessMask = 0,
+                                 .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                                 .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                 .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                 .image = imported.image,
+                                 .subresourceRange = range,
+                             });
+        vkCmdCopyImageToBuffer(b->command_buffer, imported.image, VK_IMAGE_LAYOUT_GENERAL,
+                               download.buffer, 1, &copy_region);
+        if (vkEndCommandBuffer(b->command_buffer) != VK_SUCCESS) goto cleanup;
+        if (vkQueueSubmit(a->queue, 1, &(VkSubmitInfo){
+                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                .commandBufferCount = 1,
+                .pCommandBuffers = &a->command_buffer,
+                .signalSemaphoreCount = 1,
+                .pSignalSemaphores = &sem_a.semaphore,
+            }, a->fence) != VK_SUCCESS) {
+            goto cleanup;
+        }
+        if (vkshare_export_sync_fd(a->share, &sem_a, &sync_fd) != VK_SUCCESS) {
+            fprintf(stderr, "sync_fd reuse export failed (pass %u): %s\n", pass, vkshare_last_error());
+            goto cleanup;
+        }
+        if (vkshare_import_sync_fd(b->share, &sem_b, sync_fd) != VK_SUCCESS) {
+            fprintf(stderr, "sync_fd reuse import failed (pass %u): %s\n", pass, vkshare_last_error());
+            goto cleanup;
+        }
+        if (sync_fd >= 0) {
+            close(sync_fd);
+            sync_fd = -1;
+        }
+        if (vkQueueSubmit(b->queue, 1, &(VkSubmitInfo){
+                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                .waitSemaphoreCount = 1,
+                .pWaitSemaphores = &sem_b.semaphore,
+                .pWaitDstStageMask = &wait_stage,
+                .commandBufferCount = 1,
+                .pCommandBuffers = &b->command_buffer,
+            }, b->fence) != VK_SUCCESS) {
+            goto cleanup;
+        }
+        if (wait_fence(a->device, a->fence, "sync_fd reuse A") != 0 ||
+            wait_fence(b->device, b->fence, "sync_fd reuse B") != 0) {
+            goto cleanup;
+        }
+        vkInvalidateMappedMemoryRanges(b->device, 1, &(VkMappedMemoryRange){
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .memory = download.memory,
+            .offset = 0,
+            .size = VK_WHOLE_SIZE,
+        });
+        if (count_pattern_mismatches_variant((const uint8_t *)download.mapped, TEST_WIDTH, TEST_HEIGHT, 20 + pass) != 0) {
+            fprintf(stderr, "sync_fd reuse pass %u mismatch\n", pass);
+            goto cleanup;
+        }
+    }
+    printf("[ok] SYNC_FD reusable semaphore multi-pass (4 passes)\n");
+
+    /* Test 4: pipelined 4-pass ping-pong (image + buffer). */
+    if (run_sync_fd_pingpong_image(a, b, config) != 0) {
+        goto cleanup;
+    }
+    if (buf_config) {
+        if (run_sync_fd_pingpong_buffer(a, b, buf_config) != 0) {
+            goto cleanup;
+        }
+    } else {
+        printf("[skip] buffer SYNC_FD ping-pong skipped: no shareable buffer configuration\n");
+    }
+
+    /* Test 5: FD leak check (100 submit/export/import/close cycles) + bad fd rejection. */
+    if (vkshare_import_sync_fd(b->share, &sem_b, -2) == VK_SUCCESS ||
+        vkshare_last_error()[0] == '\0') {
+        fprintf(stderr, "expected vkshare_import_sync_fd(-2) to fail loudly\n");
+        goto cleanup;
+    }
+    int fds_before = count_open_fds();
+    for (int i = 0; i < 100; ++i) {
+        if (vkResetCommandPool(a->device, a->command_pool, 0) != VK_SUCCESS ||
+            vkResetCommandPool(b->device, b->command_pool, 0) != VK_SUCCESS) {
+            goto cleanup;
+        }
+        vkResetFences(a->device, 1, &a->fence);
+        vkResetFences(b->device, 1, &b->fence);
+        if (begin_command(a->command_buffer, "sync_fd leak A") != 0 ||
+            vkEndCommandBuffer(a->command_buffer) != VK_SUCCESS ||
+            begin_command(b->command_buffer, "sync_fd leak B") != 0 ||
+            vkEndCommandBuffer(b->command_buffer) != VK_SUCCESS) {
+            goto cleanup;
+        }
+        if (vkQueueSubmit(a->queue, 1, &(VkSubmitInfo){
+                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                .commandBufferCount = 1,
+                .pCommandBuffers = &a->command_buffer,
+                .signalSemaphoreCount = 1,
+                .pSignalSemaphores = &sem_a.semaphore,
+            }, a->fence) != VK_SUCCESS) {
+            goto cleanup;
+        }
+        if (vkshare_export_sync_fd(a->share, &sem_a, &sync_fd) != VK_SUCCESS) {
+            fprintf(stderr, "sync_fd leak export[%d] failed: %s\n", i, vkshare_last_error());
+            goto cleanup;
+        }
+        if (vkshare_import_sync_fd(b->share, &sem_b, sync_fd) != VK_SUCCESS) {
+            fprintf(stderr, "sync_fd leak import[%d] failed: %s\n", i, vkshare_last_error());
+            goto cleanup;
+        }
+        if (sync_fd >= 0) {
+            close(sync_fd);
+            sync_fd = -1;
+        }
+        if (vkQueueSubmit(b->queue, 1, &(VkSubmitInfo){
+                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                .waitSemaphoreCount = 1,
+                .pWaitSemaphores = &sem_b.semaphore,
+                .pWaitDstStageMask = &wait_stage,
+                .commandBufferCount = 1,
+                .pCommandBuffers = &b->command_buffer,
+            }, b->fence) != VK_SUCCESS) {
+            goto cleanup;
+        }
+        if (wait_fence(a->device, a->fence, "sync_fd leak A") != 0 ||
+            wait_fence(b->device, b->fence, "sync_fd leak B") != 0) {
+            goto cleanup;
+        }
+    }
+    int fds_after = count_open_fds();
+    if (fds_before >= 0 && fds_after >= 0 && fds_after != fds_before) {
+        fprintf(stderr, "SYNC_FD leak detected: open fds %d -> %d\n", fds_before, fds_after);
+        goto cleanup;
+    }
+    printf("[ok] SYNC_FD stress/leak check (100 cycles, open fds %d -> %d)\n", fds_before, fds_after);
+    rc = 0;
+
+cleanup:
+    if (sync_fd >= 0) close(sync_fd);
+    if (queues_used && rc != 0) {
+        vkQueueWaitIdle(a->queue);
+        vkQueueWaitIdle(b->queue);
+    }
+    if (sem_sig.semaphore != VK_NULL_HANDLE) vkshare_semaphore_destroy(b->share, &sem_sig);
+    if (sem_b.semaphore != VK_NULL_HANDLE) vkshare_semaphore_destroy(b->share, &sem_b);
+    if (sem_a.semaphore != VK_NULL_HANDLE) vkshare_semaphore_destroy(a->share, &sem_a);
+    destroy_staging_buffer(b, &download);
+    destroy_staging_buffer(a, &upload);
+    if (imported.image != VK_NULL_HANDLE || imported.memory != VK_NULL_HANDLE) {
+        vkshare_image_destroy(b->share, &imported);
+    }
+    if (exported.image != VK_NULL_HANDLE || exported.memory != VK_NULL_HANDLE) {
+        vkshare_image_destroy(a->share, &exported);
+    }
+    return rc;
+}
+
 #define IPC_BUF_MAGIC 0x564B5342u /* "VKSB" */
 #define IPC_BUF_VERSION 1u
 
@@ -3133,13 +3941,14 @@ int main(int argc, char **argv) {
         return run_buffer_ipc_consumer(atoi(argv[2]));
     }
     if (argc >= 2 && strcmp(argv[1], "--ipc") != 0 && strcmp(argv[1], "--ipc-buffer") != 0 &&
-        strcmp(argv[1], "--timeline") != 0) {
-        fprintf(stderr, "usage: %s [--ipc | --ipc-buffer | --timeline | --ipc-consumer <fd> | --ipc-buffer-consumer <fd>]\n", argv[0]);
+        strcmp(argv[1], "--timeline") != 0 && strcmp(argv[1], "--sync-fd") != 0) {
+        fprintf(stderr, "usage: %s [--ipc | --ipc-buffer | --timeline | --sync-fd | --ipc-consumer <fd> | --ipc-buffer-consumer <fd>]\n", argv[0]);
         return 2;
     }
     int ipc_only = argc >= 2 && strcmp(argv[1], "--ipc") == 0;
     int ipc_buffer_only = argc >= 2 && strcmp(argv[1], "--ipc-buffer") == 0;
     int timeline_only = argc >= 2 && strcmp(argv[1], "--timeline") == 0;
+    int sync_fd_only = argc >= 2 && strcmp(argv[1], "--sync-fd") == 0;
     setvbuf(stdout, NULL, _IONBF, 0);
     VkInstance instance = VK_NULL_HANDLE;
     app_device_t a = {0};
@@ -3169,11 +3978,12 @@ int main(int argc, char **argv) {
     }
     printf("[info] caps: ext_mem_fd=%u ext_sem_fd=%u dma_buf=%u drm_modifier=%u "
            "buf_opaque(export=%u import=%u) buf_dma_buf(export=%u import=%u) "
-           "sem_opaque(export=%u import=%u) timeline=%u\n",
+           "sem_opaque(export=%u import=%u) sem_sync_fd(export=%u import=%u) timeline=%u\n",
            caps_a.external_memory_fd, caps_a.external_semaphore_fd, caps_a.external_memory_dma_buf,
            caps_a.image_drm_format_modifier, caps_a.opaque_fd_buffer_export,
            caps_a.opaque_fd_buffer_import, caps_a.dma_buf_buffer_export, caps_a.dma_buf_buffer_import,
            caps_a.semaphore_opaque_fd_export, caps_a.semaphore_opaque_fd_import,
+           caps_a.semaphore_sync_fd_export, caps_a.semaphore_sync_fd_import,
            caps_a.timeline_semaphore);
 
     if (!caps_a.external_memory_fd || !caps_b.external_memory_fd) {
@@ -3243,6 +4053,18 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
         printf("vkshare timeline test PASSED\n");
+        rc = 0;
+        goto cleanup;
+    }
+    if (sync_fd_only) {
+        if (run_sync_fd_suite(&a, &b, &configs[0], buf_config_count > 0 ? &buf_configs[0] : NULL,
+                              &caps_a, &caps_b) != 0) {
+            goto cleanup;
+        }
+        if (check_validation_clean("vkshare_test --sync-fd") != 0) {
+            goto cleanup;
+        }
+        printf("vkshare sync_fd test PASSED\n");
         rc = 0;
         goto cleanup;
     }
@@ -3373,6 +4195,67 @@ int main(int argc, char **argv) {
             vkshare_last_error()[0] == '\0') {
             fprintf(stderr, "expected undefined-format modifier lookup to fail loudly\n");
             goto cleanup;
+        }
+        vkshare_image_info_t sync_img = base_info;
+        sync_img.handle_type = VKSHARE_HANDLE_SYNC_FD;
+        if (vkshare_query_image_support(a.share, &sync_img, &f) == VK_SUCCESS ||
+            vkshare_last_error()[0] == '\0') {
+            fprintf(stderr, "expected SYNC_FD image query to fail loudly\n");
+            goto cleanup;
+        }
+        vkshare_buffer_info_t sync_buf = default_buffer_info(VKSHARE_HANDLE_SYNC_FD);
+        if (vkshare_query_buffer_support(a.share, &sync_buf, &f) == VK_SUCCESS ||
+            vkshare_last_error()[0] == '\0') {
+            fprintf(stderr, "expected SYNC_FD buffer query to fail loudly\n");
+            goto cleanup;
+        }
+        vkshare_semaphore_info_t sync_sem = {
+            .handle_type = VKSHARE_HANDLE_SYNC_FD,
+            .timeline = VK_FALSE,
+            .initial_value = 0,
+        };
+        if (vkshare_export_semaphore(a.share, &sync_sem, &bad, &bad_fd) == VK_SUCCESS ||
+            vkshare_last_error()[0] == '\0') {
+            fprintf(stderr, "expected SYNC_FD vkshare_export_semaphore to fail loudly\n");
+            goto cleanup;
+        }
+        vkshare_semaphore_info_t sync_timeline = {
+            .handle_type = VKSHARE_HANDLE_SYNC_FD,
+            .timeline = VK_TRUE,
+            .initial_value = 0,
+        };
+        if (vkshare_create_semaphore(a.share, &sync_timeline, &bad) == VK_SUCCESS ||
+            vkshare_last_error()[0] == '\0') {
+            fprintf(stderr, "expected SYNC_FD timeline vkshare_create_semaphore to fail loudly\n");
+            goto cleanup;
+        }
+        if (vkshare_import_semaphore(b.share, &sync_timeline, -1, &bad) == VK_SUCCESS ||
+            vkshare_last_error()[0] == '\0') {
+            fprintf(stderr, "expected SYNC_FD timeline vkshare_import_semaphore to fail loudly\n");
+            goto cleanup;
+        }
+        if (vkshare_import_semaphore(b.share, &sync_sem, -2, &bad) == VK_SUCCESS ||
+            vkshare_last_error()[0] == '\0') {
+            fprintf(stderr, "expected SYNC_FD fd==-2 import to fail loudly\n");
+            goto cleanup;
+        }
+        if (use_semaphores) {
+            vkshare_semaphore_info_t op_sem = {
+                .handle_type = VKSHARE_HANDLE_OPAQUE_FD,
+                .timeline = VK_FALSE,
+                .initial_value = 0,
+            };
+            vkshare_semaphore_t op = {0};
+            if (vkshare_create_semaphore(a.share, &op_sem, &op) == VK_SUCCESS) {
+                int sfd = -1;
+                VkResult sr = vkshare_export_sync_fd(a.share, &op, &sfd);
+                vkshare_semaphore_destroy(a.share, &op);
+                if (sr == VK_SUCCESS || vkshare_last_error()[0] == '\0') {
+                    if (sfd >= 0) close(sfd);
+                    fprintf(stderr, "expected vkshare_export_sync_fd on OPAQUE_FD semaphore to fail loudly\n");
+                    goto cleanup;
+                }
+            }
         }
         printf("[ok] loud error paths\n");
     }

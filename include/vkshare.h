@@ -40,10 +40,11 @@ extern "C" {
 #define VKSHARE_DRM_MODIFIER_AUTO UINT64_MAX
 #define VKSHARE_INVALID_MEMORY_TYPE UINT32_MAX
 
-/* Handle families supported by vkshare. Semaphores accept OPAQUE_FD only. */
+/* Handle families supported by vkshare. SYNC_FD is for binary semaphores only. */
 typedef enum vkshare_handle_type {
     VKSHARE_HANDLE_DMA_BUF = 0,
-    VKSHARE_HANDLE_OPAQUE_FD = 1
+    VKSHARE_HANDLE_OPAQUE_FD = 1,
+    VKSHARE_HANDLE_SYNC_FD = 2
 } vkshare_handle_type_t;
 
 /* Opaque context that wraps caller-owned Vulkan handles. */
@@ -61,6 +62,8 @@ typedef struct vkshare_caps {
     VkBool32 semaphore_opaque_fd_export;
     VkBool32 semaphore_opaque_fd_import;
     VkBool32 timeline_semaphore;        /* Vulkan 1.2 timeline feature supported */
+    VkBool32 semaphore_sync_fd_export;
+    VkBool32 semaphore_sync_fd_import;
 } vkshare_caps_t;
 
 /*
@@ -147,14 +150,15 @@ typedef struct vkshare_buffer {
 } vkshare_buffer_t;
 
 typedef struct vkshare_semaphore_info {
-    vkshare_handle_type_t handle_type; /* must be VKSHARE_HANDLE_OPAQUE_FD */
-    VkBool32 timeline;                 /* VK_FALSE = binary semaphore */
+    vkshare_handle_type_t handle_type; /* OPAQUE_FD (binary/timeline) or SYNC_FD (binary only) */
+    VkBool32 timeline;                 /* VK_FALSE = binary semaphore; must be VK_FALSE for SYNC_FD */
     uint64_t initial_value;            /* timeline only; import requires 0 */
 } vkshare_semaphore_info_t;
 
 typedef struct vkshare_semaphore {
     VkSemaphore semaphore;
     VkBool32 timeline;
+    vkshare_handle_type_t handle_type;
 } vkshare_semaphore_t;
 
 /* Human-readable detail for the most recent failure on the calling thread. */
@@ -260,9 +264,23 @@ VKSHARE_API VkResult vkshare_import_buffer(const vkshare_device_t *device,
 VKSHARE_API void vkshare_buffer_destroy(const vkshare_device_t *device, vkshare_buffer_t *buffer);
 
 /*
+ * Create an exportable external semaphore (OPAQUE_FD binary/timeline or SYNC_FD
+ * binary) without exporting an fd yet. Required for SYNC_FD because Vulkan
+ * requires a pending or completed queue signal before calling
+ * vkshare_export_sync_fd(). Also valid for OPAQUE_FD.
+ */
+VKSHARE_API VkResult vkshare_create_semaphore(const vkshare_device_t *device,
+                                              const vkshare_semaphore_info_t *info,
+                                              vkshare_semaphore_t *out_semaphore);
+
+/*
  * Create an exportable external semaphore (binary or timeline) and export an
  * OPAQUE_FD handle. On success the caller owns *out_fd (with FD_CLOEXEC set)
  * and must close() it or import it into another device.
+ *
+ * For SYNC_FD semaphores, use vkshare_create_semaphore() followed by
+ * vkshare_export_sync_fd() after vkQueueSubmit(); passing VKSHARE_HANDLE_SYNC_FD
+ * here fails loudly with VK_ERROR_FEATURE_NOT_PRESENT.
  */
 VKSHARE_API VkResult vkshare_export_semaphore(const vkshare_device_t *device,
                                               const vkshare_semaphore_info_t *info,
@@ -270,9 +288,33 @@ VKSHARE_API VkResult vkshare_export_semaphore(const vkshare_device_t *device,
                                               int *out_fd);
 
 /*
- * Import an OPAQUE_FD external semaphore payload into this device.
- * The fd is duplicated internally with FD_CLOEXEC; the caller retains ownership
- * of fd. Imported semaphores are not exportable; destroy with
+ * Export a one-shot Linux sync_file fd from a VKSHARE_HANDLE_SYNC_FD binary
+ * semaphore after vkQueueSubmit(). Per Vulkan spec, *out_fd == -1 is valid
+ * when the semaphore is already signaled; when *out_fd >= 0, FD_CLOEXEC is set
+ * and the caller owns the fd. Exporting resets the semaphore to unsignaled.
+ */
+VKSHARE_API VkResult vkshare_export_sync_fd(const vkshare_device_t *device,
+                                            const vkshare_semaphore_t *semaphore,
+                                            int *out_fd);
+
+/*
+ * Temporarily import a SYNC_FD (VK_SEMAPHORE_IMPORT_TEMPORARY_BIT) into an
+ * existing binary vkshare_semaphore_t. When fd >= 0, the fd is duplicated
+ * internally with FD_CLOEXEC and the caller retains ownership of fd. Passing
+ * fd == -1 is valid per Vulkan spec and represents an already-signaled fence.
+ */
+VKSHARE_API VkResult vkshare_import_sync_fd(const vkshare_device_t *device,
+                                            vkshare_semaphore_t *semaphore,
+                                            int fd);
+
+/*
+ * Import an external semaphore payload into this device:
+ *   - OPAQUE_FD: requires fd >= 0; permanent import (flags = 0).
+ *   - SYNC_FD: binary only; accepts fd >= 0 or fd == -1 (already signaled);
+ *     temporary import (VK_SEMAPHORE_IMPORT_TEMPORARY_BIT).
+ *
+ * When fd >= 0, the fd is duplicated internally with FD_CLOEXEC; the caller
+ * retains ownership of fd. Imported semaphores are not exportable; destroy with
  * vkshare_semaphore_destroy().
  */
 VKSHARE_API VkResult vkshare_import_semaphore(const vkshare_device_t *device,

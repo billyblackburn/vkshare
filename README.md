@@ -11,7 +11,7 @@ devices or processes. It attaches to the application's existing `VkInstance` /
 | `VK_KHR_external_memory_fd` | Export/import Linux file descriptors for `VkDeviceMemory` |
 | `VK_EXT_external_memory_dma_buf` | DMA-BUF handle type for buffers/images |
 | `VK_EXT_image_drm_format_modifier` | `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT` images and modifier selection |
-| `VK_KHR_external_semaphore_fd` | Export/import `OPAQUE_FD` external semaphores (binary + timeline) |
+| `VK_KHR_external_semaphore_fd` | Export/import `OPAQUE_FD` (binary + timeline) and `SYNC_FD` (binary one-shot) external semaphores |
 
 The app keeps ownership of its Vulkan instance, device, queues, command buffers, layout
 transitions, synchronization protocol, UI, and lifetime. `vkshare` never creates a
@@ -41,9 +41,14 @@ transitions, synchronization protocol, UI, and lifetime. `vkshare` never creates
     `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT` (including automatic modifier selection on
     export)
 - **External semaphores** —
-  - `vkshare_export_semaphore` / `vkshare_import_semaphore` using
-    `VKSHARE_HANDLE_OPAQUE_FD`
-  - Supports binary and timeline semaphores
+  - `OPAQUE_FD`: `vkshare_export_semaphore` / `vkshare_import_semaphore` (binary and timeline;
+    permanent import, requires `fd >= 0`).
+  - `SYNC_FD` (one-shot Linux `sync_file`): `vkshare_create_semaphore` +
+    `vkshare_export_sync_fd` (after `vkQueueSubmit`) and `vkshare_import_semaphore` /
+    `vkshare_import_sync_fd` (binary only, `VK_SEMAPHORE_IMPORT_TEMPORARY_BIT`, accepts
+    `fd == -1` for already-signaled per Vulkan spec, compatible with `poll()`).
+  - `vkshare_create_semaphore` is also valid for `OPAQUE_FD` when you want creation separated
+    from fd export.
 - **Loud errors** — functions return `VkResult`; `vkshare_last_error()` gives an actionable
   message on the calling thread.
 
@@ -58,9 +63,10 @@ GPU/driver** or crossing **different drivers and kernel subsystems**:
   AMD GPU, or Vulkan + OpenGL on the same Mesa/NVIDIA driver).
 - **`DMA_BUF`** is what crosses **different drivers / subsystems** (Vulkan → Wayland, GBM,
   PipeWire, Intel Level Zero, or cross-GPU PRIME where supported).
-- **`SYNC_FD` *(roadmap)*** — adding optional `VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT`
-  (`SYNC_FD`) support later will cover explicit Linux compositor, PipeWire, and Intel Level Zero
-  sync without changing the core `vkshare` design.
+- **`SYNC_FD`** (`VKSHARE_HANDLE_SYNC_FD`) — optional `VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT`
+  binary one-shot Linux `sync_file` fences for explicit Linux compositor, PipeWire, and Intel
+  Level Zero sync (export after `vkQueueSubmit`, `poll()`-compatible, `fd == -1` means already
+  signaled, temporary import via `VK_SEMAPHORE_IMPORT_TEMPORARY_BIT`).
 
 ### Cross-vendor bridge adapters
 
@@ -70,12 +76,12 @@ full FD-ownership, UUID-matching, and synchronization guide:
 
 | Target runtime | Example / scaffold | Handle & sync | Status |
 | --- | --- | --- | --- |
-| **Vulkan ↔ Vulkan** | [`tests/test_vkshare.c`](tests/test_vkshare.c) | `OPAQUE_FD` + `DMA_BUF`, binary/timeline `OPAQUE_FD` | Verified (RADV, NVIDIA, Lavapipe) |
+| **Vulkan ↔ Vulkan** | [`tests/test_vkshare.c`](tests/test_vkshare.c) | `OPAQUE_FD` + `DMA_BUF`, binary/timeline `OPAQUE_FD`, binary `SYNC_FD` | Verified (RADV, NVIDIA, Lavapipe) |
 | **NVIDIA CUDA** *(+ PyTorch CUDA)* | [`examples/vkshare_cuda_demo.c`](examples/vkshare_cuda_demo.c) | `OPAQUE_FD` buffer + timeline `OPAQUE_FD` | Verified (RTX 4060 / 5090 + VVL) |
 | **OpenGL / EGL** | [`examples/vkshare_gl_demo.c`](examples/vkshare_gl_demo.c) | `OPAQUE_FD` buffer + 2 binary `OPAQUE_FD` semaphores | Verified (RADV + RTX 4060 + VVL) |
 | **GBM / Wayland** | [`examples/vkshare_gbm_demo.c`](examples/vkshare_gbm_demo.c), [`examples/vkshare_wayland_demo.c`](examples/vkshare_wayland_demo.c) | `DMA_BUF` + DRM format modifier | Verified (RADV GBM+Wayland; NVIDIA GBM) |
 | **AMD ROCm / HIP** *(+ PyTorch ROCm)* | [`examples/vkshare_hip_demo.c`](examples/vkshare_hip_demo.c) | `OPAQUE_FD` buffer + timeline `OPAQUE_FD` | Scaffold (SDK-gated; untested without ROCm) |
-| **Intel Level Zero / SYCL** | [`examples/vkshare_l0_demo.c`](examples/vkshare_l0_demo.c) | `DMA_BUF` buffer (`SYNC_FD` roadmap) | Scaffold (SDK-gated; untested without L0) |
+| **Intel Level Zero / SYCL** | [`examples/vkshare_l0_demo.c`](examples/vkshare_l0_demo.c) | `DMA_BUF` buffer (host fence today; `SYNC_FD` available in `libvkshare`) | Scaffold (SDK-gated; untested without L0) |
 
 ## Requirements
 
@@ -124,7 +130,10 @@ host lacks a capability; set `VKSHARE_REQUIRE_INTEROP=1` to make missing interop
    producer/consumer without `vkDeviceWaitIdle` for both images and buffers, verifying every
    intermediate readback. Binary semaphore roundtrips run in `vkshare_test`; timeline semaphores
    run in a separate `vkshare_test --timeline` process (avoiding fd-number-reuse false positives
-   in older validation layers when binary and timeline fds share numbers). Run with
+   in older validation layers when binary and timeline fds share numbers). `SYNC_FD` one-shot
+   `sync_file` tests run in a separate `vkshare_test --sync-fd` process (`FD_CLOEXEC`, `poll()`
+   readiness, `fd == -1` already-signaled import, reusable semaphore multi-pass, pipelined
+   4-pass image/buffer ping-pong, and 100-cycle fd-leak check). Run with
    `VKSHARE_VALIDATION=1` to enable Khronos Synchronization Validation plus a debug
    messenger that fails the test on any validation error.
 4. **FD leak & error stress** (`vkshare_test`): 1,000 export/import/destroy cycles each for
@@ -343,6 +352,31 @@ For timeline semaphores set `.timeline = VK_TRUE` and `.initial_value = 0`. Impo
 timeline semaphores observe subsequent signals on the shared timeline; the test signals
 value `1` on device A and waits for value `1` on device B.
 
+### One-shot `SYNC_FD` fence handoff
+
+```c
+vkshare_semaphore_info_t sync_info = {
+    .handle_type = VKSHARE_HANDLE_SYNC_FD,
+    .timeline = VK_FALSE,
+};
+
+vkshare_semaphore_t producer_sync;
+vkshare_create_semaphore(producer_share, &sync_info, &producer_sync);
+
+/* Submit work on producer signaling producer_sync.semaphore, then export sync_file fd. */
+int sync_fd = -1;
+vkshare_export_sync_fd(producer_share, &producer_sync, &sync_fd);
+/* sync_fd == -1 is valid per Vulkan spec (already signaled); otherwise FD_CLOEXEC is set. */
+
+/* Consumer imports temporarily (VK_SEMAPHORE_IMPORT_TEMPORARY_BIT); fd == -1 is allowed. */
+vkshare_semaphore_t consumer_sync;
+vkshare_import_semaphore(consumer_share, &sync_info, sync_fd, &consumer_sync);
+if (sync_fd >= 0) close(sync_fd); /* or poll() it first; vkshare kept a duplicate */
+
+/* To reuse an existing binary semaphore on later passes (after its prior wait completed): */
+/* vkshare_import_sync_fd(consumer_share, &consumer_sync, next_sync_fd); */
+```
+
 ## Driver notes and layout contract
 
 - **RADV / AMD**: `vkGetPhysicalDeviceImageFormatProperties2` reports DMA-BUF images as
@@ -381,7 +415,7 @@ value `1` on device A and waits for value `1` on device B.
   host-buffer plugin lives with its app, not here)
 - make a non-Vulkan app Vulkan-capable; it is for apps that already have a Vulkan device
   or add one
-- provide `SYNC_FD` / DRM syncobj semaphores yet
+- provide DRM syncobj timeline wrappers yet
 
 ## License
 
